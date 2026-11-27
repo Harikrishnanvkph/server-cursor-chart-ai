@@ -1588,7 +1588,7 @@ async function resolveEntityImage(meta, cleanLabel, userPrompt = '', chartTitle 
     if (meta.type === 'object') {
       const unsplashResult = await fetchUnsplashEntityImage(meta.query || cleanLabel, entitySignal);
       if (unsplashResult?.url && await validateImageUrl(unsplashResult.url, 2000, entitySignal)) {
-        triggerUnsplashDownload(unsplashResult.downloadLocation);
+        await triggerUnsplashDownload(unsplashResult.downloadLocation);
         return unsplashResult.url;
       }
 
@@ -2201,23 +2201,34 @@ async function fetchUnsplashEntityImage(query, signal = null) {
 /**
  * Fires Unsplash's required download_location tracking ping when an Unsplash image is used.
  */
-function triggerUnsplashDownload(downloadLocation) {
+async function triggerUnsplashDownload(downloadLocation) {
   const accessKey = process.env.UNSPLASH_ACCESS_KEY;
   if (!accessKey || !downloadLocation) return;
 
   try {
     const parsed = new URL(downloadLocation);
-    if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.unsplash.com') {
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'api.unsplash.com' ||
+      !/^\/photos\/[a-zA-Z0-9_-]+\/download$/.test(parsed.pathname)
+    ) {
       return;
     }
-    fetch(parsed.toString(), {
+    if (!parsed.searchParams.get('ixid')) {
+      console.warn('[Unsplash] download_location missing ixid parameter:', parsed.pathname);
+    }
+    const res = await fetch(parsed.toString(), {
       headers: {
         Authorization: `Client-ID ${accessKey}`,
         'Accept-Version': 'v1',
       },
-    }).catch(() => {});
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      console.warn('[Unsplash] download tracking failed with status:', res.status);
+    }
   } catch {
-    // Ignore malformed downloadLocation
+    // Ignore malformed downloadLocation or tracking network errors
   }
 }
 
