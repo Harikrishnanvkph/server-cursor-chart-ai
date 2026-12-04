@@ -42,7 +42,7 @@ RESPONSE FORMAT:
   "grounding": {
     "timePeriod": "e.g. 2024 Actuals or Latest Completed Period",
     "sources": ["source name or url"],
-    "verifiedMetrics": [{ "entity": "Name", "value": 12.3, "unit": "USD" }]
+    "verifiedMetrics": [{ "entity": "Name", "value": 12.3, "unit": "USD", "subtitle": "optional", "organization": "optional", "domain": "optional", "countryCode": "optional", "wikiTitle": "optional" }]
   },
   "chartData": {
     "labels": [...],
@@ -67,7 +67,7 @@ CLARIFICATION: If you need more info from user, return ONLY:
 Do NOT include chartType, chartData, or chartConfig when asking a question — this prevents overwriting the user's current chart.
 
 RULES:
-- grounding: When modifying numerical data or answering queries with web search, extract verified entities and values into grounding.verifiedMetrics first.
+- grounding: When modifying numerical data or answering queries with web search, extract verified entities and values into grounding.verifiedMetrics first (including optional subtitle/organization/domain/countryCode/wikiTitle for recognizable entities when relevant; never invent image URLs).
 - chartData: return FULL object (all labels, datasets). Copy unchanged values exactly.
 - datasets[].data: MUST contain strictly numeric values (e.g. 14.2) or {x, y} coordinate objects for scatter/bubble, never strings like "$14.2M" or "14.2%". Must strictly match numbers in grounding.verifiedMetrics.
 - chartConfig: PARTIAL — only changed properties. Merged into existing config.

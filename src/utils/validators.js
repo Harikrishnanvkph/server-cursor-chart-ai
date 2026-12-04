@@ -111,12 +111,129 @@ function coerceToFiniteNumber(val) {
 }
 
 /**
+ * Sanitize a single per-point metadata entry so it stays lean, flat, and storage-safe.
+ * Strips base64 data: URIs, blocks prototype-pollution keys, and caps string lengths.
+ */
+export function sanitizePointMetadataEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+  const MAX_CUSTOM_KEYS = 16;
+  const clean = {};
+  let count = 0;
+
+  for (const key of Object.keys(raw)) {
+    if (count >= MAX_CUSTOM_KEYS) break;
+    if (FORBIDDEN_KEYS.has(key)) continue;
+
+    const val = raw[key];
+    if (val === null || val === undefined || val === '') continue;
+
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed || trimmed.startsWith('data:')) continue;
+      if (key === 'countryCode') {
+        const iso = trimmed.toLowerCase();
+        if (/^[a-z]{2}$/.test(iso)) {
+          clean.countryCode = iso;
+          count++;
+        }
+        continue;
+      }
+      if (key === 'domain') {
+        const cleanDomain = trimmed.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+        if (cleanDomain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanDomain)) {
+          clean.domain = cleanDomain.slice(0, 160);
+          count++;
+        }
+        continue;
+      }
+      if (key === 'icon') {
+        const isSemanticIcon = /^[a-z0-9][a-z0-9:-]{0,62}$/i.test(trimmed);
+        if (isSemanticIcon || /^https?:\/\//i.test(trimmed)) {
+          clean.icon = trimmed.slice(0, isSemanticIcon ? 64 : 512);
+          count++;
+        }
+        continue;
+      }
+      const isUrlLike = key === 'url' || key === 'logo' || key === 'flag';
+      if (isUrlLike && !/^https?:\/\//i.test(trimmed)) continue;
+      clean[key] = trimmed.slice(0, isUrlLike ? 512 : 160);
+      count++;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      clean[key] = val;
+      count++;
+    } else if (typeof val === 'boolean') {
+      clean[key] = val;
+      count++;
+    }
+  }
+
+  return clean;
+}
+
+/**
+ * Sanitize optional grounding metadata emitted by the LLM (timePeriod, sources, verifiedMetrics).
+ */
+export function sanitizeGrounding(rawGrounding) {
+  if (!rawGrounding || typeof rawGrounding !== 'object') return null;
+
+  const clean = {};
+  if (typeof rawGrounding.timePeriod === 'string' && rawGrounding.timePeriod.trim()) {
+    clean.timePeriod = rawGrounding.timePeriod.trim().slice(0, 120);
+  }
+  if (Array.isArray(rawGrounding.sources)) {
+    const sources = rawGrounding.sources
+      .map(s => String(s ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 8)
+      .map(s => s.slice(0, 240));
+    if (sources.length > 0) {
+      clean.sources = sources;
+    }
+  }
+  if (Array.isArray(rawGrounding.verifiedMetrics)) {
+    const metrics = rawGrounding.verifiedMetrics
+      .filter(m => m && typeof m === 'object')
+      .slice(0, 200)
+      .map(m => {
+        const entry = {};
+        if (typeof m.entity === 'string' && m.entity.trim()) {
+          entry.entity = m.entity.trim().slice(0, 160);
+        }
+        if (m.value !== undefined && m.value !== null) {
+          const num = coerceToFiniteNumber(m.value);
+          entry.value = num;
+        }
+        const metaFields = sanitizePointMetadataEntry({
+          unit: m.unit,
+          subtitle: m.subtitle,
+          organization: m.organization,
+          domain: m.domain,
+          countryCode: m.countryCode,
+          wikiTitle: m.wikiTitle,
+          url: m.url,
+          logo: m.logo,
+          flag: m.flag,
+        });
+        return { ...entry, ...metaFields };
+      })
+      .filter(m => Object.keys(m).length > 0);
+    if (metrics.length > 0) {
+      clean.verifiedMetrics = metrics;
+    }
+  }
+
+  return Object.keys(clean).length > 0 ? clean : null;
+}
+
+/**
  * Validate and sanitize chart data returned by an AI service
  * Ensures array lengths match, numbers are finite, and types are safe
  * @param {Object} chartResponse - The raw parsed JSON from AI
  * @returns {Object} - The sanitized chart response
  */
-export function validateAndSanitizeChartData(chartResponse, isFormatRequest = false) {
+export function validateAndSanitizeChartData(chartResponse, isFormatRequest = false, formatStructure = null) {
   if (!chartResponse || typeof chartResponse !== 'object') {
     throw new Error('AI response is not a valid object');
   }
@@ -150,6 +267,26 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
       label: chartResponse.title || 'Dataset 1',
       data: isCoordinate ? [{ x: 10, y: 20 }] : Array(labels.length).fill(0)
     }];
+  }
+
+  // Sanitize optional grounding metadata and attach it onto dataContainer so it persists with chartData
+  const sanitizedGrounding = sanitizeGrounding(chartResponse.grounding || dataContainer.grounding);
+  if (sanitizedGrounding) {
+    chartResponse.grounding = sanitizedGrounding;
+    dataContainer.grounding = sanitizedGrounding;
+  }
+
+  // Build lookup of grounding.verifiedMetrics by normalized entity name for zero-cost pointMetadata enrichment
+  const groundingByEntity = new Map();
+  if (sanitizedGrounding?.verifiedMetrics) {
+    for (const metric of sanitizedGrounding.verifiedMetrics) {
+      if (metric.entity) {
+        const key = metric.entity.toLowerCase();
+        if (!groundingByEntity.has(key)) {
+          groundingByEntity.set(key, metric);
+        }
+      }
+    }
   }
 
   // 3. Sanitize each dataset
@@ -248,6 +385,58 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
         }
       }
     }
+
+    // 4. Project & sanitize lightweight per-point metadata (merging grounding, pointImageSearchQueries, and ds.pointMetadata)
+    const pointCount = Array.isArray(ds.data) ? ds.data.length : 0;
+    if (pointCount > 0) {
+      const dsLabels = Array.isArray(ds.sliceLabels) && ds.sliceLabels.length > 0 ? ds.sliceLabels : labels;
+      const builtMetadata = new Array(pointCount);
+      let hasAnyMeta = false;
+
+      for (let ptIdx = 0; ptIdx < pointCount; ptIdx++) {
+        const labelStr = String(dsLabels[ptIdx] ?? '').trim().toLowerCase();
+        const groundMatch =
+          (labelStr && groundingByEntity.get(labelStr)) ||
+          (sanitizedGrounding?.verifiedMetrics?.length === pointCount ? sanitizedGrounding.verifiedMetrics[ptIdx] : null);
+        const queryMeta = Array.isArray(ds.pointImageSearchQueries) ? ds.pointImageSearchQueries[ptIdx] : null;
+        const explicitMeta = Array.isArray(ds.pointMetadata) ? ds.pointMetadata[ptIdx] : null;
+
+        const merged = sanitizePointMetadataEntry({
+          ...(groundMatch
+            ? {
+                unit: groundMatch.unit,
+                subtitle: groundMatch.subtitle,
+                organization: groundMatch.organization,
+                domain: groundMatch.domain,
+                countryCode: groundMatch.countryCode,
+                wikiTitle: groundMatch.wikiTitle,
+                url: groundMatch.url,
+                logo: groundMatch.logo,
+                flag: groundMatch.flag,
+              }
+            : {}),
+          ...(queryMeta && typeof queryMeta === 'object'
+            ? {
+                domain: queryMeta.domain,
+                countryCode: queryMeta.countryCode,
+                wikiTitle: queryMeta.wikiTitle,
+              }
+            : {}),
+          ...(explicitMeta && typeof explicitMeta === 'object' ? explicitMeta : {}),
+        });
+
+        builtMetadata[ptIdx] = merged;
+        if (Object.keys(merged).length > 0) {
+          hasAnyMeta = true;
+        }
+      }
+
+      if (hasAnyMeta) {
+        ds.pointMetadata = builtMetadata;
+      } else if (Array.isArray(ds.pointMetadata)) {
+        delete ds.pointMetadata;
+      }
+    }
   });
 
   // Ensure both data and chartData point to the sanitized container for full compatibility
@@ -256,7 +445,7 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
 
   // Sanitize and ensure formatContent resource bundle ONLY when format requested or formatContent returned
   if (isFormatRequest || chartResponse.formatContent || (chartResponse.contentBank && Object.keys(chartResponse.contentBank).length > 0)) {
-    chartResponse.formatContent = sanitizeFormatContent(chartResponse.formatContent, chartResponse, dataContainer);
+    chartResponse.formatContent = sanitizeFormatContent(chartResponse.formatContent, chartResponse, dataContainer, formatStructure);
   } else {
     delete chartResponse.formatContent;
     delete chartResponse.contentBank;
@@ -266,10 +455,53 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
 }
 
 /**
+ * Sanitize and reconcile customZones output map against requested customAiSlots.
+ * Supports object maps and arrays, unwraps { text | content | value } wrappers,
+ * and remaps prompt-text or sourceZoneId keys back to canonical slot_... keys.
+ */
+export function sanitizeCustomZones(rawSources, customAiSlots = []) {
+  const keyLookup = new Map();
+  const norm = (s) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+  for (const slot of Array.isArray(customAiSlots) ? customAiSlots : []) {
+    if (!slot?.key?.trim()) continue;
+    const k = slot.key.trim();
+    keyLookup.set(k.toLowerCase(), k);
+    if (slot.sourceZoneId?.trim()) keyLookup.set(slot.sourceZoneId.trim().toLowerCase(), k);
+    if (slot.prompt?.trim()) keyLookup.set(norm(slot.prompt), k);
+  }
+
+  const clean = {};
+  let count = 0;
+  const add = (rawKey, rawVal) => {
+    if (count >= 40 || typeof rawKey !== 'string' || rawVal === null || rawVal === undefined) return;
+    const rawTrim = rawKey.trim();
+    const mapped = keyLookup.get(norm(rawKey)) || (/^[a-zA-Z0-9_-]{1,64}$/.test(rawTrim) ? rawTrim : null);
+    if (!mapped || mapped === '__proto__' || mapped === 'constructor' || mapped === 'prototype') return;
+    const unwrapped = typeof rawVal === 'object' && !Array.isArray(rawVal)
+      ? (rawVal.text ?? rawVal.content ?? rawVal.value ?? JSON.stringify(rawVal))
+      : rawVal;
+    const strVal = String(unwrapped).trim().slice(0, 4000);
+    if (!strVal) return;
+    if (!Object.prototype.hasOwnProperty.call(clean, mapped)) count++;
+    clean[mapped] = strVal;
+  };
+
+  for (const src of Array.isArray(rawSources) ? rawSources : [rawSources]) {
+    if (!src || typeof src !== 'object') continue;
+    if (Array.isArray(src)) {
+      for (const item of src) if (item && typeof item === 'object') add(item.key ?? item.slotKey ?? item.id ?? item.prompt, item.text ?? item.value ?? item.content);
+    } else {
+      for (const [k, v] of Object.entries(src)) add(k, v);
+    }
+  }
+  return count > 0 ? clean : null;
+}
+
+/**
  * Sanitize and normalize formatContent resource bundle
  * Guarantees a valid, crash-proof tiered bundle for frontend layout engines
  */
-function sanitizeFormatContent(rawBundle, chartResponse, dataContainer) {
+function sanitizeFormatContent(rawBundle, chartResponse, dataContainer, formatStructure = null) {
   const fallbackTitle = chartResponse.title || 'Data Insights';
   const fallbackSubtitle = chartResponse.subtitle || 'Analysis Overview';
   const bundle = (rawBundle && typeof rawBundle === 'object') ? { ...rawBundle } : {};
@@ -302,15 +534,29 @@ function sanitizeFormatContent(rawBundle, chartResponse, dataContainer) {
   };
 
   // 4. Stats
+  const sanitizeSemanticIcon = (rawIcon) => {
+    if (typeof rawIcon !== 'string') return undefined;
+    const trimmed = rawIcon.trim();
+    return /^[a-z0-9:-]{1,48}$/i.test(trimmed) ? trimmed : undefined;
+  };
+
   let stats = Array.isArray(bundle.stats) ? bundle.stats : [];
   stats = stats
     .filter(s => s && typeof s === 'object')
-    .map((s, idx) => ({
-      value: String(s.value ?? ''),
-      label: String(s.label ?? `Metric ${idx + 1}`),
-      trend: ['up', 'down', 'flat'].includes(s.trend) ? s.trend : 'flat',
-      priority: typeof s.priority === 'number' ? s.priority : idx + 1
-    }));
+    .map((s, idx) => {
+      const icon = sanitizeSemanticIcon(s.icon);
+      const subtext = typeof s.subtext === 'string' && s.subtext.trim()
+        ? s.subtext.trim().slice(0, 80)
+        : undefined;
+      return {
+        value: String(s.value ?? ''),
+        label: String(s.label ?? `Metric ${idx + 1}`),
+        trend: ['up', 'down', 'flat'].includes(s.trend) ? s.trend : 'flat',
+        priority: typeof s.priority === 'number' ? s.priority : idx + 1,
+        ...(icon ? { icon } : {}),
+        ...(subtext ? { subtext } : {}),
+      };
+    });
 
   if (stats.length === 0) {
     const firstDs = dataContainer.datasets[0];
@@ -330,16 +576,45 @@ function sanitizeFormatContent(rawBundle, chartResponse, dataContainer) {
 
   // 5. Callouts
   const rawCallouts = bundle.callouts && typeof bundle.callouts === 'object' ? bundle.callouts : {};
+  const calloutIcon = sanitizeSemanticIcon(rawCallouts.icon);
   bundle.callouts = {
     keyInsight: String(rawCallouts.keyInsight || bundle.callout || 'Notable variation observed across primary indicators.'),
-    takeaway: String(rawCallouts.takeaway || 'Strategic focus recommended for high-performing segments.')
+    takeaway: String(rawCallouts.takeaway || 'Strategic focus recommended for high-performing segments.'),
+    ...(calloutIcon ? { icon: calloutIcon } : {}),
   };
 
-  // 6. Source & Visual Keywords
+  // 6. Source, Footnote, Unit Metadata & Visual Keywords
   bundle.source = String(bundle.source || chartResponse.grounding?.sources?.[0] || 'Verified Data Report');
+  bundle.footnote = typeof bundle.footnote === 'string'
+    ? bundle.footnote.trim().slice(0, 220)
+    : '';
+  if (bundle.unitMeta && typeof bundle.unitMeta === 'object' && !Array.isArray(bundle.unitMeta)) {
+    const rawUnit = bundle.unitMeta;
+    bundle.unitMeta = {
+      prefix: String(rawUnit.prefix ?? '').slice(0, 12),
+      suffix: String(rawUnit.suffix ?? '').slice(0, 24),
+      ...(typeof rawUnit.isAdditive === 'boolean' ? { isAdditive: rawUnit.isAdditive } : {}),
+      collectiveNoun: String(rawUnit.collectiveNoun ?? '').slice(0, 60),
+    };
+  }
   bundle.visualKeywords = Array.isArray(bundle.visualKeywords)
     ? bundle.visualKeywords.map(k => String(k))
     : Array.isArray(bundle.keywords) ? bundle.keywords.map(k => String(k)) : [fallbackTitle];
+
+  // 6b. Custom AI-bound slot outputs (formatContent.customZones)
+  const cleanCustomZones = sanitizeCustomZones(
+    [
+      bundle.customZones,
+      bundle.custom_zones,
+      chartResponse.customZones,
+      chartResponse.custom_zones,
+      bundle.contentBank?.customZones,
+    ],
+    formatStructure?.customAiSlots
+  );
+  if (cleanCustomZones) {
+    bundle.customZones = cleanCustomZones;
+  }
 
   // 7. Backward compatibility fields
   bundle.title = bundle.titles.standard;

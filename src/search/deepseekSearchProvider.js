@@ -55,7 +55,8 @@ export class DeepSeekSearchProvider {
           const url = item.url || 'No URL';
           const date = item.date ? ` (${item.date.split('T')[0]})` : '';
           const source = item.site_name ? ` [${item.site_name}]` : '';
-          const content = item.summary || item.snippet || '';
+          const rawContent = item.summary || item.snippet || '';
+          const content = rawContent.length > 1200 ? `${rawContent.slice(0, 1200)}…` : rawContent;
 
           return `[Result ${index + 1}]${source}${date}
 Title: ${title}

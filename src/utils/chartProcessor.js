@@ -6,6 +6,60 @@ import { searchService } from '../search/searchService.js';
 import { validateAndSanitizeChartData } from './validators.js';
 import { combineAbortSignals, throwIfAborted } from './abortUtils.js';
 
+function buildDefaultPointImageConfig(chartType = 'bar') {
+  const size = ['pie', 'doughnut', 'polarArea', 'pie3d', 'doughnut3d'].includes(chartType)
+    ? 24
+    : ['line', 'scatter', 'bubble', 'radar'].includes(chartType)
+      ? 16
+      : 20;
+  return {
+    type: 'regular',
+    size,
+    position: 'center',
+    arrow: false,
+    arrowColor: '#666666',
+    borderWidth: 3,
+    borderColor: '#ffffff',
+    offset: 40,
+    fillSlice: true,
+    fillBar: true,
+    imageFit: 'contain',
+  };
+}
+
+export function ensureGeneratedPointImageConfigDefaults(chartResponse) {
+  if (!chartResponse || typeof chartResponse !== 'object') return chartResponse;
+  const chartType = chartResponse.chartType || 'bar';
+  const container = chartResponse.chartData || chartResponse.data;
+  if (!container || !Array.isArray(container.datasets)) return chartResponse;
+
+  const labelCount = Array.isArray(container.labels) ? container.labels.length : 0;
+  for (const ds of container.datasets) {
+    if (!ds || typeof ds !== 'object') continue;
+    const count = Array.isArray(ds.data) && ds.data.length > 0 ? ds.data.length : labelCount;
+    if (count <= 0) continue;
+
+    const existing = Array.isArray(ds.pointImageConfig) ? ds.pointImageConfig : [];
+    ds.pointImageConfig = Array.from({ length: count }, (_, idx) => {
+      const defaults = buildDefaultPointImageConfig(chartType);
+      const entry = existing[idx];
+      if (!entry || typeof entry !== 'object') {
+        return defaults;
+      }
+      const isCallout = entry.position === 'callout';
+      return {
+        ...defaults,
+        ...entry,
+        fillBar: entry.fillBar !== undefined ? entry.fillBar : !isCallout,
+        fillSlice: entry.fillSlice !== undefined ? entry.fillSlice : !isCallout,
+        imageFit: entry.imageFit || defaults.imageFit,
+      };
+    });
+  }
+
+  return chartResponse;
+}
+
 export function extractDataUrisForPrompt(chartData) {
   const placeholderToDataUri = new Map();
   const labelToDataUri = new Map();
@@ -134,6 +188,7 @@ export class ChartProcessor {
    */
   async generateChart(inputText, model, templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
     const signal = options?.signal;
+    const includeImages = options?.includeImages;
     try {
       throwIfAborted(signal);
       // Get AI context (lightweight chart schema or rich format/contentBank schema)
@@ -189,8 +244,8 @@ export class ChartProcessor {
       throwIfAborted(signal);
 
       // Construct prompts
-      const systemPrompt = this.buildSystemPrompt(aiContext, templateStructure, formatStructure, searchResults);
-      const userPrompt = this.buildUserPrompt(inputText, templateStructure);
+      const systemPrompt = this.buildSystemPrompt(aiContext, templateStructure, formatStructure, searchResults, includeImages);
+      const userPrompt = this.buildUserPrompt(inputText, templateStructure, includeImages, formatStructure);
 
       // Make service-specific API call
       // Generous token budget prevents truncation on multi-dataset or search-grounded charts
@@ -213,7 +268,10 @@ export class ChartProcessor {
       const chartData = this.parseJSON(cleanedResponse, this.adapter.serviceName);
 
       // Sanitize and strictly validate chart structure and numeric values
-      validateAndSanitizeChartData(chartData, Boolean(formatStructure));
+      validateAndSanitizeChartData(chartData, Boolean(formatStructure), formatStructure);
+
+      // Ensure newly generated datasets default to Fill Bar -> contain image settings
+      ensureGeneratedPointImageConfigDefaults(chartData);
 
       // Ensure user_message exists
       if (!chartData.user_message) {
@@ -226,9 +284,9 @@ export class ChartProcessor {
         chartData.searchWarning = searchWarning;
       }
 
-      // Automatically resolve country flags or famous people photos programmatically
+      // Automatically resolve country flags, entity images, or format-required point images programmatically
       try {
-        await this.resolvePointImages(chartData, inputText, signal);
+        await this.resolvePointImages(chartData, inputText, signal, Boolean(formatStructure?.needsPointImages), includeImages);
       } catch (err) {
         if (signal?.aborted || err?.name === 'AbortError') throw err;
         console.error('Error resolving point images in generateChart:', err);
@@ -281,6 +339,7 @@ export class ChartProcessor {
    */
   async modifyChart(inputText, currentChartState, messageHistory = [], model, templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
     const signal = options?.signal;
+    const includeImages = options?.includeImages;
     try {
       throwIfAborted(signal);
       // Get modification context (with caching)
@@ -348,7 +407,8 @@ export class ChartProcessor {
         inputText,
         templateStructure,
         formatStructure,
-        searchResults
+        searchResults,
+        includeImages
       );
 
       // Make service-specific API call with higher tokens for format or multi-dataset modifications
@@ -370,7 +430,7 @@ export class ChartProcessor {
 
       // Sanitize and validate modified chart data if chartData is present
       if (chartData.chartData || chartData.data) {
-        validateAndSanitizeChartData(chartData, Boolean(formatStructure));
+        validateAndSanitizeChartData(chartData, Boolean(formatStructure), formatStructure);
       }
 
       // Restore original data: URIs swapped out for placeholders prior to prompt construction
@@ -380,9 +440,9 @@ export class ChartProcessor {
         chartData.searchWarning = searchWarning;
       }
 
-      // Automatically resolve country flags or famous people photos programmatically
+      // Automatically resolve country flags, entity images, or format-required point images programmatically
       try {
-        await this.resolvePointImages(chartData, inputText, signal);
+        await this.resolvePointImages(chartData, inputText, signal, Boolean(formatStructure?.needsPointImages), includeImages);
       } catch (err) {
         if (signal?.aborted || err?.name === 'AbortError') throw err;
         console.error('Error resolving point images in modifyChart:', err);
@@ -474,7 +534,7 @@ export class ChartProcessor {
    * @param {Object} templateStructure - Template structure metadata
    * @returns {string} - System prompt
    */
-  buildSystemPrompt(aiContext, templateStructure = null, formatStructure = null, searchResults = null) {
+  buildSystemPrompt(aiContext, templateStructure = null, formatStructure = null, searchResults = null, includeImages = undefined) {
     const currentYear = new Date().getFullYear();
     let prompt = `${aiContext}
 
@@ -599,6 +659,39 @@ FORMAT LAYOUT SPECIFICS:
 Active format: "${formatStructure.formatName}" (${formatStructure.category || 'infographic'}, ${formatStructure.dimensions?.width}x${formatStructure.dimensions?.height}).
 Tailor the tone and content of "formatContent" to fit the ${formatStructure.theme?.mood || 'professional'} theme.`;
       }
+
+      if (Array.isArray(formatStructure.zones) && formatStructure.zones.some(z => z && (z.adminMessage || z.userNote))) {
+        prompt += `\n\nFORMAT ZONE INSTRUCTIONS:`;
+        formatStructure.zones.forEach(z => {
+          if (z && z.type !== 'chart' && (z.adminMessage || z.userNote)) {
+            prompt += `\n - "${z.role || z.type}" (max ${z.maxCharacters || 300} chars)`;
+            if (z.adminMessage) prompt += ` — instruction: "${z.adminMessage}"`;
+            if (z.userNote) prompt += ` — user note: "${z.userNote}"`;
+          }
+        });
+      }
+
+      if (Array.isArray(formatStructure.customAiSlots) && formatStructure.customAiSlots.length > 0) {
+        prompt += `\n\nCUSTOM BOUND AI SLOTS (MUST BE INCLUDED inside "formatContent.customZones"):
+The active format includes custom AI-bound text slots. You MUST include a "customZones" object inside "formatContent" with an entry for EVERY slot key listed below:`;
+        formatStructure.customAiSlots.forEach(slot => {
+          if (!slot || !slot.key || !slot.prompt) return;
+          const outType = slot.outputType && slot.outputType !== 'auto' ? `, output: ${slot.outputType}` : '';
+          prompt += `\n - "${slot.key}" (suggested fit ~${slot.maxCharacters || 200} chars, ~${slot.maxLines || 3} lines${outType}): "${slot.prompt}"`;
+          if (slot.userNote) prompt += ` [User note: "${slot.userNote}"]`;
+        });
+        prompt += `\nRules for formatContent.customZones:
+- Place the object at formatContent.customZones using the EXACT slot keys above (e.g. "slot_a1b2c3d4").
+- Follow each slot prompt's instructions accurately, including any explicit word-count or length requests (e.g. "minimum 50 words").
+- Ground every entity, rank (rank(1) = highest value record), and number in the verified chart data; never invent statistics.`;
+      }
+
+      if (includeImages === true || (includeImages !== false && formatStructure.needsPointImages)) {
+        prompt += `
+
+DYNAMIC IMAGE BINDINGS REQUIRED:
+The active format or user toggle has enabled dynamic data-point image slots (e.g. {{rank(1).image}}). You MUST include "pointImages" (array of null/empty strings matching labels length), "pointImageConfig", and "pointImageSearchQueries" (structured metadata objects per label: { "type": "person"|"company"|"country"|"media"|"product"|"place"|"object", "query": "specific context-disambiguated web image search query", "wikiTitle": "Exact_Wikipedia_Title", "domain": "company.com", "countryCode": "iso2", "context": "2-5 topic keywords from user prompt" }) in each dataset so the template's image slots populate automatically.`;
+      }
     }
 
     return prompt;
@@ -610,15 +703,23 @@ Tailor the tone and content of "formatContent" to fit the ${formatStructure.them
    * @param {Object} templateStructure - Template structure metadata (includes contentType for each section)
    * @returns {string} - User prompt
    */
-  buildUserPrompt(inputText, templateStructure = null) {
+  buildUserPrompt(inputText, templateStructure = null, includeImages = undefined, formatStructure = null) {
     let prompt = `User request: ${inputText}
 
 Please generate chart data in valid JSON format.`;
 
-    // F4: Reinforce pointImages instructions when user mentions image-related keywords
+    if (Array.isArray(formatStructure?.customAiSlots) && formatStructure.customAiSlots.length > 0) {
+      prompt += `\n\nREQUIRED "formatContent.customZones" SLOTS (include every key inside formatContent.customZones):`;
+      formatStructure.customAiSlots.forEach(slot => {
+        if (!slot || !slot.key || !slot.prompt) return;
+        prompt += `\n- "${slot.key}": ${slot.prompt}`;
+      });
+    }
+
+    // F4: Reinforce pointImages instructions when includeImages is true or (not explicitly false and user mentions image keywords)
     const imageKeywords = /\b(image|images|icon|icons|picture|pictures|logo|logos|photo|photos|emoji|avatar|avatars|portrait|portraits|profile|profiles|flag|flags|brand|brands|emblem|emblems|symbol|symbols)\b/i;
-    if (imageKeywords.test(inputText)) {
-      prompt += `\n\nIMPORTANT: The user wants images on data points. You MUST include "pointImages" (array of null/empty strings), "pointImageConfig" (array of config objects), and "pointImageSearchQueries" (array of structured metadata objects per label: { "type": "person"|"company"|"country"|"media"|"product"|"place"|"object", "query": "specific context-disambiguated web image search query", "wikiTitle": "Exact_Wikipedia_Title", "domain": "company.com", "countryCode": "iso2", "context": "2-5 topic keywords from user prompt" }) in each dataset. All arrays must match labels length.`;
+    if (includeImages !== false && (includeImages === true || imageKeywords.test(inputText))) {
+      prompt += `\n\nIMPORTANT: Include structured entity metadata so the server can populate images/logos/flags on data points. You MUST include "pointImages" (array of null/empty strings), "pointImageConfig" (array of config objects), and "pointImageSearchQueries" (array of structured metadata objects per label: { "type": "person"|"company"|"country"|"media"|"product"|"place"|"object", "query": "specific context-disambiguated web image search query", "wikiTitle": "Exact_Wikipedia_Title", "domain": "company.com", "countryCode": "iso2", "context": "2-5 topic keywords from user prompt" }) in each dataset. All arrays must match labels length.`;
     }
 
     // Multi-Dataset / Grouped Chart Detection: Ensure models (especially Gemini) generate separate datasets for comparative metrics
@@ -646,7 +747,7 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
    * @param {Object} templateStructure - Template structure metadata
    * @returns {string} - Modification prompt
    */
-  buildModificationPrompt(modificationContext, currentChartState, messageHistory, inputText, templateStructure = null, formatStructure = null, searchResults = null) {
+  buildModificationPrompt(modificationContext, currentChartState, messageHistory, inputText, templateStructure = null, formatStructure = null, searchResults = null, includeImages = undefined) {
     // Increased from 2→5 messages and 150→300 chars for better AI context
     const recentHistory = messageHistory.slice(-5).map(msg => {
       // Truncate long messages to first 300 characters
@@ -719,13 +820,23 @@ When modifying template content, you MUST return a valid "formatContent" object 
 - "callouts": { "keyInsight", "takeaway" }
 - "source": string
 - "contentBank": full asset bank with updated titles, subtitles, catchyPhrases, and textBlocks (b1 to b8).`;
+
+      if (Array.isArray(formatStructure.customAiSlots) && formatStructure.customAiSlots.length > 0) {
+        prompt += `\n- "customZones": object mapping EVERY custom AI slot key below to its updated text aligned with the modification:`;
+        formatStructure.customAiSlots.forEach(slot => {
+          if (!slot || !slot.key || !slot.prompt) return;
+          const outType = slot.outputType && slot.outputType !== 'auto' ? `, output: ${slot.outputType}` : '';
+          prompt += `\n   * "${slot.key}" (max ~${slot.maxCharacters || 200} chars${outType}): "${slot.prompt}"`;
+          if (slot.userNote) prompt += ` [User note: "${slot.userNote}"]`;
+        });
+      }
     } else {
       prompt += `\n\nNOTE: No template layout is active. Text areas/zones are not available in chart-only mode.`;
     }
 
-    // Reinforce pointImages instructions during modifications when user requests images/icons/flags/logos
+    // Reinforce pointImages instructions during modifications when includeImages is enabled
     const imageKeywords = /\b(image|images|icon|icons|picture|pictures|logo|logos|photo|photos|emoji|avatar|avatars|portrait|portraits|profile|profiles|flag|flags|brand|brands|emblem|emblems|symbol|symbols)\b/i;
-    if (imageKeywords.test(inputText)) {
+    if (includeImages !== false && (includeImages === true || imageKeywords.test(inputText))) {
       prompt += `\n\nIMPORTANT: The user wants images on data points. You MUST include "pointImages" (array of null/empty strings), "pointImageConfig" (array of config objects), and "pointImageSearchQueries" (array of structured metadata objects per label: { "type": "person"|"company"|"country"|"media"|"product"|"place"|"object", "query": "specific context-disambiguated web image search query", "wikiTitle": "Exact_Wikipedia_Title", "domain": "company.com", "countryCode": "iso2", "context": "2-5 topic keywords from user prompt" }) in each dataset of "chartData.datasets". All arrays must match labels length.`;
     }
 
@@ -1237,7 +1348,7 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
    * Automatically resolve context-accurate images across multiple web & encyclopedia sources
    * (Brave Image Search, Tavily Image Search with descriptions, Brand Logo CDNs, FlagCDN, Unsplash, and Wikipedia).
    */
-  async resolvePointImages(chartData, userPrompt, signal = null) {
+  async resolvePointImages(chartData, userPrompt, signal = null, forcePointImages = false, includeImages = undefined) {
     if (!chartData || signal?.aborted) return;
 
     // Resolve target data container
@@ -1250,10 +1361,30 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
     const labels = chartDataContainer.labels || [];
     if (!labels.length) return;
 
+    // STRICT COST & ATTRIBUTION GATE:
+    // When Include Web Images toggle is explicitly OFF (includeImages === false),
+    // never perform any external HTTP/search lookups (even if a template has image bindings).
+    // Preserve inline data:image/... URIs (user uploads) and strip unvalidated placeholders cleanly.
+    if (includeImages === false) {
+      datasets.forEach(ds => {
+        if (Array.isArray(ds?.pointImages)) {
+          ds.pointImages = ds.pointImages.map(img => {
+            if (typeof img === 'string' && img.startsWith('data:')) return img;
+            if (typeof img === 'string' && /^https?:\/\//i.test(img) && !isPlaceholderImageUrl(img)) {
+              return normalizeWikimediaUrl(img);
+            }
+            return null;
+          });
+        }
+      });
+      return;
+    }
+
     const chartTitle = chartData.title || chartData.chartConfig?.plugins?.title?.text || '';
     const promptLower = (userPrompt || '').toLowerCase();
     const wantsFlags = /\b(flag|flags|country flag|country flags)\b/i.test(promptLower);
     const wantsImages = /\b(image|images|icon|icons|picture|pictures|photo|photos|avatar|avatars|portrait|portraits|profile|profiles|flag|flags|logo|logos|brand|brands|emblem|emblems|symbol|symbols)\b/i.test(promptLower);
+    const effectiveForceImages = Boolean(forcePointImages) || includeImages === true;
 
     // Check if the LLM already returned pointImages or pointImageSearchQueries
     const hasPointImages = datasets.some(ds =>
@@ -1261,13 +1392,27 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
       (ds.pointImageSearchQueries && Array.isArray(ds.pointImageSearchQueries) && ds.pointImageSearchQueries.length > 0)
     );
 
-    // If no image/flag is requested, and the LLM didn't return any pointImages/queries, do nothing
-    if (!wantsFlags && !wantsImages && !hasPointImages) {
+    // If no image/flag is requested, format doesn't require point images, toggle is not enabled, and LLM didn't return any pointImages/queries, do nothing
+    if (!wantsFlags && !wantsImages && !hasPointImages && !effectiveForceImages) {
       return;
     }
 
     const fetchTasks = [];
+    const ensurePointMetadataSlot = (ds, idx) => {
+      if (!Array.isArray(ds.pointMetadata)) {
+        ds.pointMetadata = Array.from({ length: labels.length }, () => ({}));
+      } else {
+        while (ds.pointMetadata.length < labels.length) {
+          ds.pointMetadata.push({});
+        }
+      }
+      if (!ds.pointMetadata[idx] || typeof ds.pointMetadata[idx] !== 'object') {
+        ds.pointMetadata[idx] = {};
+      }
+      return ds.pointMetadata[idx];
+    };
 
+    const chartType = chartData.chartType || 'bar';
     datasets.forEach(ds => {
       // Ensure pointImages array exists and matches the labels length
       if (!ds.pointImages || !Array.isArray(ds.pointImages)) {
@@ -1280,35 +1425,59 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
 
       // Ensure pointImageConfig exists and matches labels length
       if (!ds.pointImageConfig || !Array.isArray(ds.pointImageConfig)) {
-        ds.pointImageConfig = Array(labels.length).fill(null).map(() => ({
-          type: "circle",
-          size: 24,
-          position: "center",
-          arrow: false
-        }));
+        ds.pointImageConfig = Array(labels.length).fill(null).map(() => buildDefaultPointImageConfig(chartType));
       } else {
         while (ds.pointImageConfig.length < labels.length) {
-          ds.pointImageConfig.push({
-            type: "circle",
-            size: 24,
-            position: "center",
-            arrow: false
-          });
+          ds.pointImageConfig.push(buildDefaultPointImageConfig(chartType));
         }
       }
 
       labels.forEach((label, idx) => {
         const currentImg = ds.pointImages[idx];
-        // Preserve uploaded inline data: URIs untouched
-        if (typeof currentImg === 'string' && currentImg.startsWith('data:')) {
-          return;
-        }
-
         const cleanLabel = String(label || '').trim();
         if (!cleanLabel) return;
 
         const rawQueryMeta = ds.pointImageSearchQueries ? ds.pointImageSearchQueries[idx] : null;
-        const meta = parsePointImageMeta(rawQueryMeta, cleanLabel, userPrompt, chartTitle, wantsFlags);
+        const pointMetaEntry = Array.isArray(ds.pointMetadata) ? ds.pointMetadata[idx] : null;
+        const meta = parsePointImageMeta(rawQueryMeta, cleanLabel, userPrompt, chartTitle, wantsFlags, pointMetaEntry);
+
+        // Preserve uploaded inline data: URIs untouched for primary image
+        const hasInlineDataUri = typeof currentImg === 'string' && currentImg.startsWith('data:');
+
+        // Resolve secondary brand logo in pointMetadata[idx].logo when a person has an affiliated domain/organization
+        const affiliatedDomain = meta.domain || (typeof pointMetaEntry?.domain === 'string' ? pointMetaEntry.domain.trim() : '');
+        const affiliatedOrg = typeof pointMetaEntry?.organization === 'string' ? pointMetaEntry.organization.trim() : '';
+        if (meta.type === 'person' && (affiliatedDomain || affiliatedOrg)) {
+          const existingLogo = pointMetaEntry?.logo;
+          if (!existingLogo || typeof existingLogo !== 'string' || !/^https?:\/\//i.test(existingLogo)) {
+            const logoTarget = affiliatedOrg || affiliatedDomain;
+            fetchTasks.push(async () => {
+              if (signal?.aborted) return;
+              const logoMeta = parsePointImageMeta(
+                {
+                  type: 'company',
+                  query: `${logoTarget} official logo`,
+                  domain: affiliatedDomain,
+                  wikiTitle: '',
+                  context: `${logoTarget} brand logo`,
+                },
+                logoTarget,
+                userPrompt,
+                chartTitle,
+                false
+              );
+              const resolvedLogo = await resolveEntityImage(logoMeta, logoTarget, userPrompt, chartTitle, signal);
+              if (resolvedLogo) {
+                const slot = ensurePointMetadataSlot(ds, idx);
+                slot.logo = normalizeWikimediaUrl(resolvedLogo);
+              }
+            });
+          }
+        }
+
+        if (hasInlineDataUri) {
+          return;
+        }
 
         // 1. Resolve country flag ONLY when entity type is 'country' or user explicitly asked for flags
         if (meta.type === 'country' || wantsFlags) {
@@ -1322,6 +1491,11 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
         }
 
         // 2. Resolve entity image across our multi-source context-aware pipeline
+        // If person has an affiliated corporate domain, strip domain from primary lookup so we get their portrait rather than company logo
+        const primaryMeta = meta.type === 'person' && meta.domain
+          ? { ...meta, domain: '' }
+          : meta;
+
         const isUrl = (url) => typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'));
         const isDuplicate = currentImg && ds.pointImages.filter(img => img === currentImg).length > 1;
 
@@ -1336,7 +1510,7 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
           }
 
           if (signal?.aborted) return;
-          const resolvedUrl = await resolveEntityImage(meta, cleanLabel, userPrompt, chartTitle, signal);
+          const resolvedUrl = await resolveEntityImage(primaryMeta, cleanLabel, userPrompt, chartTitle, signal);
           ds.pointImages[idx] = resolvedUrl ? normalizeWikimediaUrl(resolvedUrl) : null;
         });
       });
@@ -1346,21 +1520,47 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
       await runWithConcurrency(fetchTasks, 5, signal);
     }
 
-    // Final pass: normalize all Wikimedia/Wikipedia image URLs to official Special:FilePath format (skip data: URIs)
+    // Final pass: normalize Wikimedia URLs & collect image attribution provenance
+    const attributionSet = new Set();
     datasets.forEach(ds => {
       if (ds.pointImages && Array.isArray(ds.pointImages)) {
-        ds.pointImages = ds.pointImages.map(img =>
-          (typeof img === 'string' && img.startsWith('data:')) ? img : normalizeWikimediaUrl(img)
-        );
+        ds.pointImages = ds.pointImages.map(img => {
+          const out = (typeof img === 'string' && img.startsWith('data:')) ? img : normalizeWikimediaUrl(img);
+          const attr = inferImageAttribution(out);
+          if (attr) attributionSet.add(attr);
+          return out;
+        });
+      }
+      if (Array.isArray(ds.pointMetadata)) {
+        ds.pointMetadata.forEach(pm => {
+          if (pm && typeof pm.logo === 'string') {
+            const attr = inferImageAttribution(pm.logo);
+            if (attr) attributionSet.add(attr);
+          }
+        });
       }
     });
+
+    if (attributionSet.size > 0) {
+      chartDataContainer.imageAttributions = Array.from(attributionSet);
+    }
   }
+}
+
+function inferImageAttribution(url) {
+  if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+  const lower = url.toLowerCase();
+  if (lower.includes('wikimedia.org') || lower.includes('wikipedia.org')) return 'Wikimedia Commons';
+  if (lower.includes('flagcdn.com')) return 'FlagCDN';
+  if (lower.includes('unsplash.com')) return 'Unsplash';
+  if (lower.includes('logo.clearbit.com') || lower.includes('t2.gstatic.com')) return 'Brand Logo';
+  return 'Web Image';
 }
 
 /**
  * Parse and normalize structured or string pointImageSearchQueries item into rich entity metadata
  */
-function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = '', wantsFlags = false) {
+function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = '', wantsFlags = false, fallbackPointMeta = null) {
   const combinedContextText = `${userPrompt || ''} ${chartTitle || ''}`.trim();
   const contextLower = combinedContextText.toLowerCase();
 
@@ -1382,6 +1582,16 @@ function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = 
     query = rawMeta.trim();
   }
 
+  if (fallbackPointMeta && typeof fallbackPointMeta === 'object') {
+    if (!wikiTitle && typeof fallbackPointMeta.wikiTitle === 'string') wikiTitle = fallbackPointMeta.wikiTitle.trim();
+    if (!domain && typeof fallbackPointMeta.domain === 'string') {
+      domain = fallbackPointMeta.domain.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').trim();
+    }
+    if (!countryCode && typeof fallbackPointMeta.countryCode === 'string') {
+      countryCode = fallbackPointMeta.countryCode.toLowerCase().trim();
+    }
+  }
+
   const rawEntityBase = (wikiTitle ? wikiTitle.replace(/_/g, ' ').replace(/\s*\([^)]*\)\s*/g, ' ') : '') || cleanLabel;
   const cleanEntityName = rawEntityBase
     .replace(/\b(official|profile|face|portrait|headshot|brand|logo|png|svg|flag|poster|movie|film|product|photo|picture|image|icon)\b/gi, '')
@@ -1393,9 +1603,11 @@ function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = 
   if (type === 'logo' || type === 'brand' || type === 'software') type = 'company';
   if (type === 'flag') type = 'country';
 
-  // If the LLM's own search query or domain indicates a brand/logo lookup, route to the logo pipeline
-  if (domain || /\b(logo|icon)\b/i.test(query)) {
-    type = 'company';
+  // Only coerce to company if type wasn't explicitly 'person' (persons can carry affiliated corporate domains)
+  if ((domain && type !== 'person') || /\b(logo|icon)\b/i.test(query)) {
+    if (type !== 'person') {
+      type = 'company';
+    }
   }
 
   if (!validTypes.has(type)) {
@@ -2401,6 +2613,117 @@ const COUNTRY_MAP = {
 function getCountryCode(name) {
   if (!name) return null;
   return COUNTRY_MAP[name.toLowerCase().trim()] || null;
+}
+
+/**
+ * Lazy on-demand batch resolver for Dynamic Data Binding `.image`, `.logo`, and `.flag` assets.
+ * Reuses the existing multi-source image pipeline (Wikimedia, Clearbit, Wikipedia, Brave/Tavily,
+ * FlagCDN, Google Favicon) and shared in-memory LRU cache without making any LLM requests.
+ *
+ * @param {Array<{ index: number, name: string, assetType?: 'image'|'logo'|'flag', type?: string, organization?: string, domain?: string, countryCode?: string, wikiTitle?: string, context?: string }>} entities
+ * @param {{ chartTitle?: string, signal?: AbortSignal | null }} options
+ * @returns {Promise<Array<{ index: number, assetType: 'image'|'logo'|'flag', url: string | null }>>}
+ */
+export async function resolveEntityAssetsBatch(entities = [], options = {}) {
+  const { chartTitle = '', signal = null } = options;
+  if (!Array.isArray(entities) || entities.length === 0) return [];
+
+  const capped = entities.slice(0, 25);
+  const results = new Array(capped.length);
+
+  const tasks = capped.map((item, slotIdx) => async () => {
+    const index = Number.isInteger(item?.index) ? item.index : slotIdx;
+    const rawAssetType = String(item?.assetType || 'image').toLowerCase().trim();
+    const assetType = rawAssetType === 'logo' || rawAssetType === 'flag' ? rawAssetType : 'image';
+    const cleanName = String(item?.name || '').trim();
+    const organization = String(item?.organization || '').trim();
+    const domain = String(item?.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').trim();
+    const rawCountryCode = String(item?.countryCode || '').toLowerCase().trim();
+    const wikiTitle = String(item?.wikiTitle || '').trim();
+    const context = String(item?.context || chartTitle || '').trim();
+
+    if (signal?.aborted || (!cleanName && !organization && !domain && !rawCountryCode)) {
+      results[slotIdx] = { index, assetType, url: null };
+      return;
+    }
+
+    // 1. Flag lookup (deterministic, zero external fetch)
+    if (assetType === 'flag') {
+      const iso = /^[a-z]{2}$/.test(rawCountryCode)
+        ? rawCountryCode
+        : getCountryCode(cleanName) || getCountryCode(organization);
+      results[slotIdx] = {
+        index,
+        assetType,
+        url: iso ? `https://flagcdn.com/w80/${iso}.png` : null,
+      };
+      return;
+    }
+
+    // 2. Company/brand logo lookup (forces company pipeline using organization || name + domain)
+    if (assetType === 'logo') {
+      const logoTarget = organization || cleanName;
+      const logoMeta = parsePointImageMeta(
+        {
+          type: 'company',
+          query: `${logoTarget} official logo`,
+          domain,
+          wikiTitle: organization ? '' : wikiTitle,
+          context: context || `${logoTarget} brand logo`,
+        },
+        logoTarget,
+        context,
+        chartTitle,
+        false
+      );
+      const resolvedLogo = await resolveEntityImage(logoMeta, logoTarget, context, chartTitle, signal);
+      results[slotIdx] = {
+        index,
+        assetType,
+        url: resolvedLogo ? normalizeWikimediaUrl(resolvedLogo) : null,
+      };
+      return;
+    }
+
+    // 3. Entity primary image lookup (portrait/photo/country flag/company emblem)
+    // IMPORTANT: If a person has an affiliated `organization` + `domain` (e.g., Elon Musk + tesla.com),
+    // do NOT pass `domain` into the primary `.image` lookup so we resolve their portrait instead of Tesla's logo.
+    const rawType = String(item?.type || '').toLowerCase().trim();
+    const isPersonWithCompany = Boolean(organization) && rawType !== 'company';
+    const imageMeta = parsePointImageMeta(
+      {
+        type: rawType || (isPersonWithCompany ? 'person' : ''),
+        wikiTitle,
+        domain: isPersonWithCompany ? '' : domain,
+        countryCode: rawType === 'country' ? rawCountryCode : '',
+        context,
+      },
+      cleanName,
+      context,
+      chartTitle,
+      false
+    );
+
+    if (imageMeta.type === 'country') {
+      const iso = /^[a-z]{2}$/.test(imageMeta.countryCode)
+        ? imageMeta.countryCode
+        : getCountryCode(cleanName);
+      if (iso) {
+        results[slotIdx] = { index, assetType, url: `https://flagcdn.com/w80/${iso}.png` };
+        return;
+      }
+    }
+
+    const resolvedImg = await resolveEntityImage(imageMeta, cleanName, context, chartTitle, signal);
+    results[slotIdx] = {
+      index,
+      assetType,
+      url: resolvedImg ? normalizeWikimediaUrl(resolvedImg) : null,
+    };
+  });
+
+  await runWithConcurrency(tasks, 5, signal);
+  return results;
 }
 
 /**

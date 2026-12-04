@@ -234,6 +234,72 @@ app.use('/api/data', requireAuth, dataRoutes, templateRoutes);
 // Utilities (no requireAuth because img tags cannot send Auth headers, protected via ALLOWED_PROXY_DOMAINS whitelist)
 app.use('/api/proxy', lazyRouter(() => import('./routes/imageProxyRoutes.js')));
 
+// Dedicated rate limiter for lazy on-demand entity asset resolution (separate from AI credit quota)
+const entityAssetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many entity asset resolution requests. Please try again shortly.' }
+});
+
+// Lazy on-demand entity asset resolver for Dynamic Data Binding (.image / .logo / .flag)
+// Does NOT call any LLM or consume AI credits; reuses the multi-source image resolver + LRU cache.
+app.post('/api/resolve-entity-assets', requireAuth, entityAssetLimiter, async (req, res) => {
+  const { entities, chartTitle } = req.body || {};
+
+  if (!Array.isArray(entities) || entities.length === 0) {
+    return res.status(400).json({ error: 'entities must be a non-empty array' });
+  }
+  if (entities.length > 25) {
+    return res.status(400).json({ error: 'At most 25 entities may be resolved per request' });
+  }
+
+  const sanitizedEntities = entities.map((item, idx) => ({
+    index: Number.isInteger(item?.index) && item.index >= 0 ? item.index : idx,
+    name: typeof item?.name === 'string' ? item.name.trim().slice(0, 160) : '',
+    assetType: item?.assetType === 'logo' || item?.assetType === 'flag' ? item.assetType : 'image',
+    type: typeof item?.type === 'string' ? item.type.trim().slice(0, 32) : '',
+    organization: typeof item?.organization === 'string' ? item.organization.trim().slice(0, 160) : '',
+    domain: typeof item?.domain === 'string' ? item.domain.trim().slice(0, 160) : '',
+    countryCode: typeof item?.countryCode === 'string' ? item.countryCode.trim().slice(0, 8) : '',
+    wikiTitle: typeof item?.wikiTitle === 'string' ? item.wikiTitle.trim().slice(0, 160) : '',
+    context: typeof item?.context === 'string' ? item.context.trim().slice(0, 200) : '',
+  }));
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort(new DOMException('Client disconnected', 'AbortError'));
+    }
+  });
+
+  try {
+    const { resolveEntityAssetsBatch } = await import('./utils/chartProcessor.js');
+    const results = await resolveEntityAssetsBatch(sanitizedEntities, {
+      chartTitle: typeof chartTitle === 'string' ? chartTitle.trim().slice(0, 200) : '',
+      signal: abortController.signal,
+    });
+
+    if (abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
+
+    return res.json({ results });
+  } catch (error) {
+    if (abortController.signal.aborted || error?.name === 'AbortError') {
+      if (!res.writableEnded) {
+        return res.status(499).json({ error: 'Client cancelled request' });
+      }
+      return;
+    }
+    console.error('Error in /api/resolve-entity-assets:', error);
+    if (!res.writableEnded) {
+      return res.status(500).json({ error: 'Failed to resolve entity assets' });
+    }
+  }
+});
+
 // Security monitoring endpoints (admin only)
 app.get('/admin/security/stats', requireAuth, requireAdmin, (req, res) => {
   const stats = getSecurityStats();
@@ -349,14 +415,9 @@ app.post('/api/process-chart-enhanced', requireAuth, aiLimiter, async (req, res)
       updatedSubscription = deductResult;
     }
 
-    // Intercept input to force images if toggle is on
-    let finalInput = input;
-    if (includeImages) {
-      const hasImageKeywords = /\b(image|images|icon|icons|picture|pictures|photo|photos|avatar|avatars|portrait|portraits|profile|profiles|flag|flags|logo|logos|brand|brands|emblem|emblems|symbol|symbols)\b/i.test(input.toLowerCase());
-      if (!hasImageKeywords) {
-        finalInput = input + " (with images)";
-      }
-    }
+    // Pass clean user input and forward includeImages strictly via processor options
+    const finalInput = input;
+    const hasIncludeImagesFlag = typeof includeImages === 'boolean';
 
     // Service registry — lazy-loads only the requested AI provider SDK/processor on demand
     const geminiSvc = { load: () => import('./services/geminiService.js').then((m) => ({ generate: m.generateChartDataWithGemini, modify: m.modifyChartDataWithGemini })), apiKey: 'GEMINI_API_KEY' };
@@ -381,9 +442,14 @@ app.post('/api/process-chart-enhanced', requireAuth, aiLimiter, async (req, res)
 
     console.log(`🤖 Processing chart request using: ${service.toUpperCase()} (Model: ${model || 'default'})`);
 
+    const processorOptions = {
+      signal: abortController.signal,
+      ...(hasIncludeImagesFlag ? { includeImages } : {}),
+    };
+
     const aiResponse = (currentChartState && conversationId)
-      ? await svc.modify(finalInput, currentChartState, messageHistory || [], model, templateStructure, formatStructure, webSearch, searchProvider, { signal: abortController.signal })
-      : await svc.generate(finalInput, model, templateStructure, formatStructure, webSearch, searchProvider, { signal: abortController.signal });
+      ? await svc.modify(finalInput, currentChartState, messageHistory || [], model, templateStructure, formatStructure, webSearch, searchProvider, processorOptions)
+      : await svc.generate(finalInput, model, templateStructure, formatStructure, webSearch, searchProvider, processorOptions);
 
     if (abortController.signal.aborted || res.writableEnded) {
       if (creditDeducted && userId) {

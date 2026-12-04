@@ -6,62 +6,11 @@ import templateService from '../services/templateService.js';
 import formatService from '../services/formatService.js';
 import { supabaseAdminClient } from '../supabase/client.js';
 import { canSaveCloudChart } from '../services/subscriptionService.js';
+import { sanitizeSvgContent } from '../utils/formatValidation.js';
+
+export { sanitizeSvgContent };
 
 const MAX_SHARP_UPLOAD_PIXELS = 40_000_000;
-
-export function sanitizeSvgContent(svgText) {
-  if (typeof svgText !== 'string') return '';
-
-  const dangerousTagPatterns = [
-    /<script[\s\S]*?>[\s\S]*?<\/script\s*>/gi,
-    /<script\b[^>]*\/?\s*>/gi,
-    /<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject\s*>/gi,
-    /<foreignObject\b[^>]*\/?\s*>/gi,
-    /<(iframe|object|embed|animate|animateTransform|animateMotion|set)\b[\s\S]*?>[\s\S]*?<\/\1\s*>/gi,
-    /<(iframe|object|embed|animate|animateTransform|animateMotion|set)\b[^>]*\/?\s*>/gi,
-  ];
-
-  let prev;
-  let current = svgText;
-  // Loop until stable to prevent nested bypasses like <scr<script>ipt>
-  do {
-    prev = current;
-    for (const pattern of dangerousTagPatterns) {
-      current = current.replace(pattern, '');
-    }
-    // Strip inline event handlers (e.g., onload=..., onmouseover=...)
-    current = current.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-    // Neutralize external <use href="https://..."> or <use xlink:href="...">
-    current = current.replace(
-      /(<use\b[^>]*?)\b(?:xlink:)?href\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*')/gi,
-      '$1'
-    );
-    // Decode basic numeric/named entities inside href/xlink:href attributes and strip javascript/vbscript/data:text/html
-    current = current.replace(
-      /\b(?:xlink:)?href\s*=\s*("([^"]*)"|'([^']*)')/gi,
-      (fullMatch, quoted, dq, sq) => {
-        const rawVal = dq !== undefined ? dq : (sq !== undefined ? sq : '');
-        const decoded = rawVal
-          .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
-            const cp = parseInt(hex, 16);
-            return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-          })
-          .replace(/&#(\d+);?/g, (_, dec) => {
-            const cp = parseInt(dec, 10);
-            return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-          })
-          .replace(/&colon;/gi, ':')
-          .replace(/[\x00-\x20]/g, '');
-        if (/^(?:javascript|vbscript|data\s*:\s*text\/html)/i.test(decoded)) {
-          return 'href=""';
-        }
-        return fullMatch;
-      }
-    );
-  } while (current !== prev);
-
-  return current;
-}
 
 // Lazy-load native sharp only when /upload-image actually processes a raster image (cuts serverless cold starts)
 let _sharpInstance = null;

@@ -1,6 +1,12 @@
 import express from 'express';
 import { requireAuth, requireAdmin } from '../middleware/authMiddleware.js';
 import formatService from '../services/formatService.js';
+import {
+  sanitizeFormatSkeleton,
+  validateCreateFormatBody,
+  validateUpdateFormatBody,
+  validateBulkCreateFormatsBody,
+} from '../utils/formatValidation.js';
 
 const router = express.Router();
 
@@ -58,11 +64,8 @@ router.get('/formats/:id', requireAuth, async (req, res) => {
     res.json(format);
   } catch (error) {
     console.error('Error fetching format:', error);
-    if (error.message?.includes('not found')) {
-      res.status(404).json({ error: 'Format not found' });
-    } else {
-      res.status(500).json({ error: 'Failed to fetch format' });
-    }
+    const status = error.statusCode || (error.message?.includes('not found') ? 404 : 500);
+    res.status(status).json({ error: status === 404 ? 'Format not found' : 'Failed to fetch format' });
   }
 });
 
@@ -74,13 +77,18 @@ router.post('/formats', requireAuth, async (req, res) => {
       return res.status(401).json({ error: 'User not authenticated' });
     }
 
-    const { name, skeleton, dimensions } = req.body;
-    if (!name || !skeleton || !dimensions) {
-      return res.status(400).json({ error: 'name, skeleton, and dimensions are required' });
+    const validation = validateCreateFormatBody(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
     }
 
+    const sanitizedPayload = {
+      ...validation.data,
+      skeleton: sanitizeFormatSkeleton(validation.data.skeleton),
+    };
+
     const isAdmin = req.user?.is_admin === true;
-    const format = await formatService.createFormat(userId, req.body, isAdmin);
+    const format = await formatService.createFormat(userId, sanitizedPayload, isAdmin);
     res.status(201).json(format);
   } catch (error) {
     console.error('Error creating format:', error);
@@ -96,15 +104,30 @@ router.patch('/formats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    const format = await formatService.updateFormat(id, userId, req.body, req.user?.is_admin === true);
+    const validation = validateUpdateFormatBody(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const sanitizedUpdates = {
+      ...validation.data,
+      ...(validation.data.skeleton !== undefined
+        ? { skeleton: sanitizeFormatSkeleton(validation.data.skeleton) }
+        : {}),
+    };
+
+    const format = await formatService.updateFormat(id, userId, sanitizedUpdates, req.user?.is_admin === true);
     res.json(format);
   } catch (error) {
     console.error('Error updating format:', error);
-    if (error.message?.includes('access denied')) {
-      res.status(403).json({ error: error.message });
-    } else {
-      res.status(500).json({ error: 'Failed to update format' });
-    }
+    const status =
+      error.statusCode ||
+      (error.message?.includes('access denied') || error.message?.includes('Access denied')
+        ? 403
+        : error.message?.includes('not found')
+          ? 404
+          : 500);
+    res.status(status).json({ error: status === 500 ? 'Failed to update format' : error.message });
   }
 });
 
@@ -155,12 +178,17 @@ router.post('/formats/bulk', requireAuth, requireAdmin, async (req, res) => {
       return res.status(401).json({ error: 'User not authenticated' });
     }
 
-    const { formats } = req.body;
-    if (!formats || !Array.isArray(formats) || formats.length === 0) {
-      return res.status(400).json({ error: 'formats array is required' });
+    const validation = validateBulkCreateFormatsBody(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
     }
 
-    const created = await formatService.bulkCreateFormats(userId, formats);
+    const sanitizedFormats = validation.data.formats.map((f) => ({
+      ...f,
+      skeleton: sanitizeFormatSkeleton(f.skeleton),
+    }));
+
+    const created = await formatService.bulkCreateFormats(userId, sanitizedFormats);
     res.status(201).json({ success: true, count: created.length, formats: created });
   } catch (error) {
     console.error('Error bulk creating formats:', error);

@@ -98,10 +98,14 @@ class FormatService {
         query = query.eq('is_official', true);
       }
 
-      const { data, error } = await query.single();
+      const { data, error } = await query.maybeSingle();
 
       if (error) throw error;
-      if (!data) throw new Error('Format not found');
+      if (!data) {
+        const notFound = new Error('Format not found');
+        notFound.statusCode = 404;
+        throw notFound;
+      }
 
       return data;
     } catch (error) {
@@ -185,10 +189,20 @@ class FormatService {
         query = query.eq('user_id', userId);
       }
 
-      const { data, error } = await query.select('*').single();
+      const { data, error } = await query.select('*').maybeSingle();
 
       if (error) throw error;
-      if (!data) throw new Error('Format not found or access denied');
+      if (!data) {
+        const { data: existing } = await supabaseAdminClient
+          .from('format_blueprints')
+          .select('id')
+          .eq('id', formatId)
+          .maybeSingle();
+
+        const err = new Error(existing ? 'Access denied' : 'Format not found');
+        err.statusCode = existing ? 403 : 404;
+        throw err;
+      }
 
       return data;
     } catch (error) {

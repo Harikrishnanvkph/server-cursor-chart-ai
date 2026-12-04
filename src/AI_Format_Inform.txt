@@ -14,7 +14,7 @@ The response must be a single JSON object with the following structure:
     "timePeriod": "e.g. 2024 Actuals or Latest Completed Period",
     "sources": ["source name or url"],
     "verifiedMetrics": [
-      { "entity": "Entity A", "value": 14.5, "unit": "USD" },
+      { "entity": "Entity A", "value": 14.5, "unit": "USD", "subtitle": "Optional concise role/sector", "organization": "Optional company/org", "domain": "optional-domain.com", "countryCode": "optional iso2", "wikiTitle": "Optional_Wiki_Title" },
       { "entity": "Entity B", "value": 29.8, "unit": "USD" }
     ]
   },
@@ -87,15 +87,19 @@ The response must be a single JSON object with the following structure:
       ]
     },
     "stats": [
-      { "value": "14.5", "label": "Top Metric Name", "trend": "up", "priority": 1 },
-      { "value": "29.8", "label": "Second Metric Name", "trend": "down", "priority": 2 }
+      { "value": "14.5", "label": "Top Metric Name", "trend": "up", "priority": 1, "icon": "coins" },
+      { "value": "29.8", "label": "Second Metric Name", "trend": "down", "priority": 2, "icon": "bar-chart" }
     ],
     "callouts": {
       "keyInsight": "The most significant finding or anomaly in the data.",
-      "takeaway": "Actionable conclusion or implication."
+      "takeaway": "Actionable conclusion or implication.",
+      "icon": "crown"
     },
+    "unitMeta": { "prefix": "$", "suffix": "B", "isAdditive": true, "collectiveNoun": "combined wealth" },
     "source": "Source: Name of verified data source",
-    "visualKeywords": ["3-4 specific search terms for contextual Unsplash images"]
+    "footnote": "Optional 1-sentence methodology or estimate note.",
+    "visualKeywords": ["3-4 specific search terms for contextual Unsplash images"],
+    "customZones": { "slot_example": "Optional: populated whenever CUSTOM BOUND AI SLOTS are requested in the prompt" }
   },
   "user_message": "A message for the user about the chart data."
 }
@@ -109,7 +113,7 @@ FIELD DESCRIPTIONS:
 - xAxisTitle: Descriptive label for the X axis (e.g., "Month", "Region", "Product Category")
 - yAxisTitle: Descriptive label for the Y axis (e.g., "Revenue (USD)", "Temperature (°C)", "Count")
 - grounding: Extract verified figures and time period first before emitting the data array
-- grounding.verifiedMetrics: Array of { entity, value, unit } representing the verified real-world data points
+- grounding.verifiedMetrics: Array of { entity, value, unit } representing the verified real-world data points. For recognizable entities (people, companies, countries, brands, products), you MAY include optional concise metadata fields when factually known: "subtitle" (role/industry/company), "organization" (primary company/affiliation), "domain" (official website domain like "tesla.com"), "countryCode" (2-letter ISO2 like "us", "fr"), and "wikiTitle" (canonical Wikipedia page title like "Elon_Musk"). Omit inapplicable fields; NEVER invent image URLs.
 - data.labels: Category labels for each data point (must correspond to grounding entities)
 - data.datasets[].label: Name of each dataset series
 - data.datasets[].data: The actual numeric values (must strictly match the values in grounding.verifiedMetrics)
@@ -119,10 +123,13 @@ FIELD DESCRIPTIONS:
   * formatContent.titles: { punchy, standard, detailed } matching the strict character length limits.
   * formatContent.subtitles: { short, detailed } for varying header heights.
   * formatContent.narratives: { summary, editorial, bulletPoints } providing multi-length narrative options.
-  * formatContent.stats: Array of 2-4 key metrics extracted from the data, sorted by importance (priority 1, 2, ...).
-  * formatContent.callouts: Key insight and takeaway.
+  * formatContent.stats: Array of 2-4 key metrics extracted from the data, sorted by importance (priority 1, 2, ...), each with optional "icon" from: "coins" | "bar-chart" | "crown" | "trophy" | "trending-up" | "trending-down" | "users" | "globe" | "zap" | "cpu" | "building" | "sparkles" | "clock" | "percent" | "award" | "scale" | "shield" | "heart".
+  * formatContent.callouts: Key insight, takeaway, and optional semantic "icon" from the same icon list.
+  * formatContent.unitMeta: { prefix (currency symbol like "$" or ""), suffix (scale/unit like "B", "M", "%", "s", or ""), isAdditive (true when summing categories makes sense like money/population; false for rates, percentages, speeds, scores, rankings), collectiveNoun (2-3 word noun phrase e.g. "combined wealth") }.
   * formatContent.source: Clear attribution of data provenance.
+  * formatContent.footnote: Optional concise methodology/estimate caveat note.
   * formatContent.visualKeywords: 3-4 specific photographic queries for relevant background imagery.
+  * formatContent.customZones: Object mapping each requested slot key (e.g. "slot_a1b2c3d4") to its generated text whenever CUSTOM BOUND AI SLOTS are listed.
 - contentBank: Full asset library used in the Content Bank Drawer for editorial layouts.
   * contentBank.titles: 3 alternative title options (punchy, analytical, provocative).
   * contentBank.subtitles: 3 alternative subtitle options (short, standard, detailed).
@@ -169,6 +176,6 @@ Include these additional fields in each dataset:
     "countryCode": "2-letter ISO 3166-1 alpha-2 code ONLY when type is 'country' (e.g. 'us', 'in', 'gb', 'qa') or ''",
     "context": "2-5 disambiguating keywords matching the prompt topic"
   }
-- "pointImageConfig": Array of objects like { "type": "circle", "size": 20, "position": "center", "arrow": false }
+- "pointImageConfig": Array of objects like { "type": "regular", "size": 20, "position": "center", "arrow": false, "fillBar": true, "fillSlice": true, "imageFit": "contain" }
 
 CRITICAL: Never output markdown commentary outside the JSON object.

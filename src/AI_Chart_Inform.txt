@@ -14,7 +14,7 @@ The response must be a single JSON object with the following structure:
     "timePeriod": "e.g. 2024 Actuals or Latest Completed Period",
     "sources": ["source name or url"],
     "verifiedMetrics": [
-      { "entity": "Entity A", "value": 14.5, "unit": "USD" },
+      { "entity": "Entity A", "value": 14.5, "unit": "USD", "subtitle": "Optional concise role/sector", "organization": "Optional company/org", "domain": "optional-domain.com", "countryCode": "optional iso2", "wikiTitle": "Optional_Wiki_Title" },
       { "entity": "Entity B", "value": 29.8, "unit": "USD" }
     ]
   },
@@ -41,7 +41,7 @@ FIELD DESCRIPTIONS:
 - xAxisTitle: Descriptive label for the X axis (e.g., "Month", "Region", "Product Category")
 - yAxisTitle: Descriptive label for the Y axis (e.g., "Revenue (USD)", "Temperature (°C)", "Count")
 - grounding: Extract verified figures and time period first before emitting the data array
-- grounding.verifiedMetrics: Array of { entity, value, unit } representing the verified real-world data points
+- grounding.verifiedMetrics: Array of { entity, value, unit } representing the verified real-world data points. For recognizable entities (people, companies, countries, brands, products), you MAY include optional concise metadata fields when factually known: "subtitle" (e.g. role/industry/company), "organization" (primary company/affiliation), "domain" (official company domain like "tesla.com"), "countryCode" (2-letter ISO2 like "us", "fr"), and "wikiTitle" (exact canonical Wikipedia page title like "Elon_Musk"). Omit fields that do not apply (e.g. generic dates/months). NEVER invent or guess image URLs.
 - data.labels: Category labels for each data point (must correspond to grounding entities)
 - data.datasets[].label: Name of each dataset series
 - data.datasets[].data: The actual numeric values or coordinate objects (must strictly match the values in grounding.verifiedMetrics)
@@ -107,6 +107,6 @@ Include these additional fields in each dataset:
     "countryCode": "2-letter ISO 3166-1 alpha-2 code ONLY when type is 'country' (e.g. 'us', 'in', 'gb', 'qa') or ''",
     "context": "2-5 disambiguating keywords matching the prompt topic (e.g. 'Indian Tamil action film Vijay 2022')"
   }
-- "pointImageConfig": Array of objects like { "type": "circle", "size": 20, "position": "center", "arrow": false }
+- "pointImageConfig": Array of objects like { "type": "regular", "size": 20, "position": "center", "arrow": false, "fillBar": true, "fillSlice": true, "imageFit": "contain" }
 
 CRITICAL: Never output markdown commentary outside the JSON object.
