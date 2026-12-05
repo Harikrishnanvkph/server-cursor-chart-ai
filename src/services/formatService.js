@@ -1,4 +1,8 @@
 import { supabaseAdminClient } from '../supabase/client.js';
+import {
+  extractStoragePaths,
+  filterUnreferencedStoragePaths,
+} from '../utils/formatValidation.js';
 
 class FormatService {
 
@@ -238,22 +242,40 @@ class FormatService {
 
       const deletedFormat = data[0];
 
-      // Clean up associated images from Supabase Storage (scoped to owner unless admin)
+      // Clean up associated images from Supabase Storage (scoped to owner unless admin),
+      // while preserving any assets still referenced by remaining formats (e.g., template copies).
       try {
         const allPaths = Array.from(extractStoragePaths(deletedFormat));
-        const pathsToDelete = isAdmin
+        const candidatePaths = isAdmin
           ? allPaths
           : allPaths.filter((p) => typeof p === 'string' && p.startsWith(`presets/${userId}/`));
-        if (pathsToDelete.length > 0) {
-          console.log(`Deleting associated storage assets for format ${formatId}:`, pathsToDelete);
-          const { error: storageError } = await supabaseAdminClient.storage
-            .from('format-assets')
-            .remove(pathsToDelete);
-          
-          if (storageError) {
-            console.error(`Failed to delete assets from storage for format ${formatId}:`, storageError);
+        if (candidatePaths.length > 0) {
+          let refQuery = supabaseAdminClient
+            .from('format_blueprints')
+            .select('skeleton, thumbnail_url')
+            .neq('id', formatId);
+
+          if (!isAdmin) {
+            refQuery = refQuery.eq('user_id', userId);
+          }
+
+          const { data: otherFormats, error: refError } = await refQuery;
+          if (refError) {
+            console.warn(`Skipping storage cleanup for format ${formatId} after reference check error:`, refError);
           } else {
-            console.log(`Successfully deleted ${pathsToDelete.length} assets from storage for format ${formatId}`);
+            const pathsToDelete = filterUnreferencedStoragePaths(candidatePaths, otherFormats);
+            if (pathsToDelete.length > 0) {
+              console.log(`Deleting associated storage assets for format ${formatId}:`, pathsToDelete);
+              const { error: storageError } = await supabaseAdminClient.storage
+                .from('format-assets')
+                .remove(pathsToDelete);
+
+              if (storageError) {
+                console.error(`Failed to delete assets from storage for format ${formatId}:`, storageError);
+              } else {
+                console.log(`Successfully deleted ${pathsToDelete.length} assets from storage for format ${formatId}`);
+              }
+            }
           }
         }
       } catch (storageCleanupError) {
@@ -329,44 +351,6 @@ class FormatService {
       throw error;
     }
   }
-}
-
-/**
- * Recursively extracts Supabase storage file paths from any object or string
- * @param {any} obj - Object, array, or string to scan
- * @param {Set<string>} paths - Set to collect paths in
- * @returns {Set<string>} Set of extracted paths
- */
-function extractStoragePaths(obj, paths = new Set()) {
-  if (!obj) return paths;
-
-  if (typeof obj === 'string') {
-    const marker = '/storage/v1/object/public/format-assets/';
-    const index = obj.indexOf(marker);
-    if (index !== -1) {
-      let path = obj.substring(index + marker.length);
-      // Strip query parameters or hashes if present
-      const queryIndex = path.indexOf('?');
-      if (queryIndex !== -1) path = path.substring(0, queryIndex);
-      const hashIndex = path.indexOf('#');
-      if (hashIndex !== -1) path = path.substring(0, hashIndex);
-      
-      if (path) {
-        paths.add(path);
-      }
-    }
-  } else if (Array.isArray(obj)) {
-    for (const item of obj) {
-      extractStoragePaths(item, paths);
-    }
-  } else if (typeof obj === 'object') {
-    for (const key in obj) {
-      if (Object.prototype.hasOwnProperty.call(obj, key)) {
-        extractStoragePaths(obj[key], paths);
-      }
-    }
-  }
-  return paths;
 }
 
 export default new FormatService();

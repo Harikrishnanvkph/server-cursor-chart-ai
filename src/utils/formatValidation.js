@@ -170,3 +170,56 @@ export function validateBulkCreateFormatsBody(body) {
   }
   return { ok: true, data: parsed.data };
 }
+
+/**
+ * Recursively extracts Supabase `format-assets` storage file paths from any object or string.
+ * @param {any} obj
+ * @param {Set<string>} paths
+ * @returns {Set<string>}
+ */
+export function extractStoragePaths(obj, paths = new Set()) {
+  if (!obj) return paths;
+
+  if (typeof obj === 'string') {
+    const marker = '/storage/v1/object/public/format-assets/';
+    let searchFrom = 0;
+    while (searchFrom < obj.length) {
+      const index = obj.indexOf(marker, searchFrom);
+      if (index === -1) break;
+      const start = index + marker.length;
+      let end = obj.length;
+      for (const ch of ['?', '#', '"', "'", ' ', ')', '\n', '\r', '\t']) {
+        const pos = obj.indexOf(ch, start);
+        if (pos !== -1 && pos < end) end = pos;
+      }
+      const path = obj.slice(start, end);
+      if (path) {
+        paths.add(path);
+      }
+      searchFrom = end;
+    }
+  } else if (Array.isArray(obj)) {
+    for (const item of obj) {
+      extractStoragePaths(item, paths);
+    }
+  } else if (typeof obj === 'object') {
+    for (const key in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+        extractStoragePaths(obj[key], paths);
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * Filters candidate storage paths so assets still referenced by any remaining format
+ * (such as a template copy created via "Save a Copy") are preserved on delete.
+ */
+export function filterUnreferencedStoragePaths(candidatePaths, remainingRecords) {
+  if (!Array.isArray(candidatePaths) || candidatePaths.length === 0) return [];
+  const stillReferenced = extractStoragePaths(remainingRecords || []);
+  return candidatePaths.filter(
+    (p) => typeof p === 'string' && p.length > 0 && !stillReferenced.has(p)
+  );
+}

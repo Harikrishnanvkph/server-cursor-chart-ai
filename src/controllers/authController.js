@@ -658,9 +658,27 @@ export async function githubCallback(req, res) {
 export async function passwordForgot(req, res) {
   try {
     const email = emailSchema.parse(req.body?.email)
+    const frontendBase = (process.env.ECHARTS_FRONTEND_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : process.env.FRONTEND_URL) || 'http://localhost:3002').replace(/\/+$/, '')
+    const allowedResetOrigins = new Set(
+      [process.env.ECHARTS_FRONTEND_URL, process.env.FRONTEND_URL, process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : null]
+        .filter(Boolean)
+        .map((value) => {
+          try { return new URL(value).origin } catch { return null }
+        })
+        .filter(Boolean)
+    )
+    let redirectTo = `${frontendBase}/auth/reset`
+    if (req.body?.redirectTo) {
+      let requested
+      try { requested = new URL(req.body.redirectTo) } catch { return res.status(400).json({ error: 'Invalid password reset URL' }) }
+      if (requested.pathname !== '/auth/reset' || requested.search || requested.hash || !allowedResetOrigins.has(requested.origin)) {
+        return res.status(400).json({ error: 'Password reset URL is not an approved app origin' })
+      }
+      redirectTo = requested.toString()
+    }
 
     const { error } = await supabaseUserClient.auth.resetPasswordForEmail(email, {
-      redirectTo: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/auth/reset`
+      redirectTo
     })
 
     if (error) {
