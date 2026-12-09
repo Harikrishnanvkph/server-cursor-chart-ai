@@ -52,19 +52,100 @@ function normalizeUserProfileFields(user) {
   }
 }
 
+const SUBSCRIPTION_CACHE_KEY_PATTERN = /^(subscription|ai_credits|chart_credits|wallet|credits|billing|current_period|cancel_at|dodo_|purchased_|tier|plan|has_active|is_subscribed)/i
+
+// Strip mutable subscription/credit fields before caching auth identity so /auth/me always reads live billing state
+function extractCacheableIdentity(user) {
+  if (!user || typeof user !== 'object') return user
+  const identity = {}
+  for (const [key, value] of Object.entries(user)) {
+    if (!SUBSCRIPTION_CACHE_KEY_PATTERN.test(key)) {
+      identity[key] = value
+    }
+  }
+  return identity
+}
+
+function resolveAuthRedirect(req, pathname) {
+  const frontendBase = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '')
+  if (!req.body?.redirectTo) return { url: `${frontendBase}${pathname}` }
+
+  const allowedOrigins = new Set(
+    [process.env.ECHARTS_FRONTEND_URL, process.env.FRONTEND_URL, process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : null]
+      .filter(Boolean)
+      .map((value) => {
+        try { return new URL(value).origin } catch { return null }
+      })
+      .filter(Boolean)
+  )
+
+  let requested
+  try { requested = new URL(req.body.redirectTo) } catch { return { error: 'Invalid authentication callback URL' } }
+  if (
+    requested.pathname !== pathname ||
+    requested.search ||
+    requested.hash ||
+    requested.username ||
+    requested.password ||
+    !allowedOrigins.has(requested.origin)
+  ) {
+    return { error: 'Authentication callback URL is not an approved app origin' }
+  }
+  return { url: requested.toString() }
+}
+
+function oauthCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/',
+    maxAge: 10 * 60 * 1000,
+  }
+}
+
+function setOAuthAppCookie(req, res) {
+  const app = req.query?.app === 'echarts' ? 'echarts' : 'original'
+  res.cookie('oauth_app', app, oauthCookieOptions())
+  return app
+}
+
+function clearOAuthCookies(res) {
+  const options = oauthCookieOptions()
+  delete options.maxAge
+  res.clearCookie('oauth_state', options)
+  res.clearCookie('oauth_app', options)
+}
+
+function getOAuthFrontendBase(req) {
+  const isEchartsApp = req.cookies?.oauth_app === 'echarts'
+  const frontendBase = isEchartsApp
+    ? (process.env.ECHARTS_FRONTEND_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : process.env.FRONTEND_URL) || 'http://localhost:3002')
+    : (process.env.FRONTEND_URL || 'http://localhost:3000')
+  return frontendBase.replace(/\/+$/, '')
+}
+
+function oauthErrorUrl(req, frontendBase, message) {
+  const error = encodeURIComponent(message)
+  return req.cookies?.oauth_app === 'echarts'
+    ? `${frontendBase}/?auth=signin&error=${error}`
+    : `${frontendBase}/signin?error=${error}`
+}
+
 // Sign up with email/password
 export async function signUp(req, res) {
   try {
     const { email, password, fullName } = signUpSchema.parse(req.body)
     const normalizedEmail = email.toLowerCase().trim()
-    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000'
+    const callback = resolveAuthRedirect(req, '/auth/confirm')
+    if (callback.error) return res.status(400).json({ error: callback.error })
 
     const { data, error } = await supabaseUserClient.auth.signUp({
       email: normalizedEmail,
       password,
       options: {
         data: { full_name: fullName },
-        emailRedirectTo: `${frontendUrl}/auth/confirm`,
+        emailRedirectTo: callback.url,
       }
     })
 
@@ -171,7 +252,7 @@ export async function signIn(req, res) {
 
     setSessionCookies(res, data.session)
     if (data.session?.access_token) {
-      setCachedUser(data.session.access_token, user)
+      setCachedUser(data.session.access_token, extractCacheableIdentity(user))
     }
     res.json({
       message: 'Signed in successfully',
@@ -325,7 +406,7 @@ export async function verifyOtp(req, res) {
 
     setSessionCookies(res, data.session)
     if (data.session?.access_token) {
-      setCachedUser(data.session.access_token, user)
+      setCachedUser(data.session.access_token, extractCacheableIdentity(user))
     }
     res.json({
       success: true,
@@ -350,7 +431,7 @@ export async function me(req, res) {
 
     let user = normalizeUserProfileFields(req.user)
     const userId = user.user_id || user.id
-    if (userId && !user.subscription_tier) {
+    if (userId) {
       try {
         const sub = await getUserSubscription(userId)
         if (sub) {
@@ -447,6 +528,12 @@ export async function signOut(req, res) {
 // Start Google OAuth flow
 export async function googleStart(req, res) {
   try {
+    const oauthApp = req.query?.app === 'echarts' ? 'echarts' : 'original'
+    if (oauthApp === 'echarts' && process.env.NODE_ENV === 'production' && !process.env.ECHARTS_FRONTEND_URL) {
+      return res.status(500).json({ error: 'ECHARTS_FRONTEND_URL must be configured before ECharts OAuth can start' })
+    }
+    setOAuthAppCookie(req, res)
+
     // Generate CSRF state token for security
     const state = crypto.randomBytes(32).toString('hex')
 
@@ -469,11 +556,15 @@ export async function googleStart(req, res) {
 
 // Google OAuth callback
 export async function googleCallback(req, res) {
+  const frontendBase = getOAuthFrontendBase(req)
   try {
     const { code, state } = req.query
 
     if (!code) {
-      return res.status(400).json({ error: 'Authorization code required' })
+      const message = req.query?.error ? 'Google sign-in was cancelled or could not be completed.' : 'Google sign-in could not be completed.'
+      const errorUrl = oauthErrorUrl(req, frontendBase, message)
+      clearOAuthCookies(res)
+      return res.redirect(errorUrl)
     }
 
     // Verify CSRF state token
@@ -484,12 +575,12 @@ export async function googleCallback(req, res) {
         reason: 'OAuth state mismatch',
         provider: 'google'
       })
-      const errorUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/signin?error=${encodeURIComponent('Authentication failed: invalid state')}`
+      const errorUrl = oauthErrorUrl(req, frontendBase, 'Authentication failed: invalid state')
+      clearOAuthCookies(res)
       return res.redirect(errorUrl)
     }
 
-    // Clear the state cookie
-    res.clearCookie('oauth_state', { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax', path: '/' })
+    clearOAuthCookies(res)
 
     // Exchange code for tokens
     const tokens = await googleOAuthService.exchangeCodeForToken(code)
@@ -544,11 +635,12 @@ export async function googleCallback(req, res) {
     })
 
     // Redirect to frontend with success
-    const redirectUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/auth/success?provider=google`
+    const redirectUrl = `${frontendBase}/auth/success?provider=google`
     res.redirect(redirectUrl)
 
   } catch (error) {
     console.error('Google OAuth callback error:', error)
+    clearOAuthCookies(res)
 
     // Log security event (only critical failures)
     await secureSessionStore.logSecurityEvent('oauth_callback_failed', req.ip, req.get('User-Agent'), {
@@ -556,7 +648,7 @@ export async function googleCallback(req, res) {
       error: error.message
     })
 
-    const errorUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/signin?error=${encodeURIComponent('OAuth authentication failed')}`
+    const errorUrl = oauthErrorUrl(req, frontendBase, 'OAuth authentication failed')
     res.redirect(errorUrl)
   }
 }
@@ -564,6 +656,12 @@ export async function googleCallback(req, res) {
 // Start GitHub OAuth flow
 export async function githubStart(req, res) {
   try {
+    const oauthApp = req.query?.app === 'echarts' ? 'echarts' : 'original'
+    if (oauthApp === 'echarts' && process.env.NODE_ENV === 'production' && !process.env.ECHARTS_FRONTEND_URL) {
+      return res.status(500).json({ error: 'ECHARTS_FRONTEND_URL must be configured before ECharts OAuth can start' })
+    }
+    setOAuthAppCookie(req, res)
+
     const state = crypto.randomBytes(32).toString('hex')
 
     res.cookie('oauth_state', state, {
@@ -584,11 +682,15 @@ export async function githubStart(req, res) {
 
 // GitHub OAuth callback
 export async function githubCallback(req, res) {
+  const frontendBase = getOAuthFrontendBase(req)
   try {
     const { code, state } = req.query
 
     if (!code) {
-      return res.status(400).json({ error: 'Authorization code required' })
+      const message = req.query?.error ? 'GitHub sign-in was cancelled or could not be completed.' : 'GitHub sign-in could not be completed.'
+      const errorUrl = oauthErrorUrl(req, frontendBase, message)
+      clearOAuthCookies(res)
+      return res.redirect(errorUrl)
     }
 
     const storedState = req.cookies?.oauth_state
@@ -598,11 +700,12 @@ export async function githubCallback(req, res) {
         reason: 'OAuth state mismatch',
         provider: 'github'
       })
-      const errorUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/signin?error=${encodeURIComponent('Authentication failed: invalid state')}`
+      const errorUrl = oauthErrorUrl(req, frontendBase, 'Authentication failed: invalid state')
+      clearOAuthCookies(res)
       return res.redirect(errorUrl)
     }
 
-    res.clearCookie('oauth_state', { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax', path: '/' })
+    clearOAuthCookies(res)
 
     const tokens = await githubOAuthService.exchangeCodeForToken(code)
     const userInfo = await githubOAuthService.getUserInfo(tokens.access_token)
@@ -641,15 +744,16 @@ export async function githubCallback(req, res) {
       sameSite: isProd ? 'none' : 'lax',
       path: '/',
     })
-    const redirectUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/auth/success?provider=github`
+    const redirectUrl = `${frontendBase}/auth/success?provider=github`
     res.redirect(redirectUrl)
   } catch (error) {
     console.error('GitHub OAuth callback error:', error)
+    clearOAuthCookies(res)
     await secureSessionStore.logSecurityEvent('oauth_callback_failed', req.ip, req.get('User-Agent'), {
       provider: 'github',
       error: error.message
     })
-    const errorUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/signin?error=${encodeURIComponent('GitHub authentication failed')}`
+    const errorUrl = oauthErrorUrl(req, frontendBase, 'GitHub authentication failed')
     res.redirect(errorUrl)
   }
 }
@@ -658,27 +762,11 @@ export async function githubCallback(req, res) {
 export async function passwordForgot(req, res) {
   try {
     const email = emailSchema.parse(req.body?.email)
-    const frontendBase = (process.env.ECHARTS_FRONTEND_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : process.env.FRONTEND_URL) || 'http://localhost:3002').replace(/\/+$/, '')
-    const allowedResetOrigins = new Set(
-      [process.env.ECHARTS_FRONTEND_URL, process.env.FRONTEND_URL, process.env.NODE_ENV === 'development' ? 'http://localhost:3002' : null]
-        .filter(Boolean)
-        .map((value) => {
-          try { return new URL(value).origin } catch { return null }
-        })
-        .filter(Boolean)
-    )
-    let redirectTo = `${frontendBase}/auth/reset`
-    if (req.body?.redirectTo) {
-      let requested
-      try { requested = new URL(req.body.redirectTo) } catch { return res.status(400).json({ error: 'Invalid password reset URL' }) }
-      if (requested.pathname !== '/auth/reset' || requested.search || requested.hash || !allowedResetOrigins.has(requested.origin)) {
-        return res.status(400).json({ error: 'Password reset URL is not an approved app origin' })
-      }
-      redirectTo = requested.toString()
-    }
+    const callback = resolveAuthRedirect(req, '/auth/reset')
+    if (callback.error) return res.status(400).json({ error: callback.error })
 
     const { error } = await supabaseUserClient.auth.resetPasswordForEmail(email, {
-      redirectTo
+      redirectTo: callback.url
     })
 
     if (error) {
@@ -701,9 +789,11 @@ export async function passwordReset(req, res) {
   try {
     const password = passwordSchema.parse(req.body?.password)
 
-    // The access_token should come from the reset email link (via cookie or Authorization header)
+    // The access_token should come from the explicit Authorization header or session cookie
     // Never accept tokens from request body — they may appear in proxy/server access logs
-    const tokenToUse = req.cookies?.access_token || req.headers.authorization?.replace('Bearer ', '')
+    const authHeader = req.headers.authorization
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null
+    const tokenToUse = bearerToken || req.cookies?.access_token
 
     if (!tokenToUse) {
       return res.status(401).json({ error: 'Authentication token required for password reset' })
@@ -747,12 +837,14 @@ export async function resendVerification(req, res) {
       })
     }
     secureSessionStore.recordFailedAttempt(`resend:${normalizedEmail}`)
+    const callback = resolveAuthRedirect(req, '/auth/confirm')
+    if (callback.error) return res.status(400).json({ error: callback.error })
 
     const { error } = await supabaseUserClient.auth.resend({
       type: 'signup',
       email,
       options: {
-        emailRedirectTo: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/auth/confirm`,
+        emailRedirectTo: callback.url,
       }
     })
 
@@ -794,7 +886,7 @@ export async function exchangeSession(req, res) {
     }
 
     setSessionCookies(res, { access_token: accessToken, refresh_token: refreshToken })
-    setCachedUser(accessToken, user)
+    setCachedUser(accessToken, extractCacheableIdentity(user))
     res.json({ success: true, user })
   } catch (error) {
     console.error('Exchange session error:', error)

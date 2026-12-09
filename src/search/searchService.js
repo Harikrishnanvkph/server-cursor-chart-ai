@@ -81,7 +81,6 @@ class SearchService {
   async determineSearchQuery(inputText, messageHistory = [], serviceName = 'deepseek', options = {}) {
     const parentSignal = options?.signal;
     throwIfAborted(parentSignal);
-    const currentYear = new Date().getFullYear();
     const systemPrompt = `You are a search query optimizer for a chart generation AI. Your task is to analyze the user request and recent history, then decide if we need to search the web for new factual data, statistics, or real-world information.
 
 Rules:
@@ -139,14 +138,17 @@ Examples:
     }
 
     // 2. Fallback to Gemini if available
+    throwIfAborted(parentSignal);
     if (process.env.GEMINI_API_KEY) {
       const { signal: combinedSignal, cleanup } = combineAbortSignals(parentSignal, 10000);
       try {
         const model = this.genAI.getGenerativeModel({ model: 'gemini-3.5-flash-lite' });
         const result = await raceWithAbort(model.generateContent(`${systemPrompt}\n\n${userContent}`), combinedSignal);
-        const decision = result.response.text().trim();
-        console.log(`🤖 Search Query Generator (Gemini) Decision: "${decision}"`);
-        return decision;
+        const decision = result.response.text()?.trim();
+        if (decision) {
+          console.log(`🤖 Search Query Generator (Gemini) Decision: "${decision}"`);
+          return decision;
+        }
       } catch (error) {
         if (parentSignal?.aborted) throw error;
         console.error('Error in Gemini search query determination:', error);

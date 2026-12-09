@@ -92,15 +92,19 @@ class GitHubOAuthService {
     }
 
     const user = await userRes.json()
-    let primaryEmail = user.email
 
-    if (emailsRes.ok) {
-      const emails = await emailsRes.json()
-      if (Array.isArray(emails)) {
-        const primaryVerified = emails.find((e) => e.primary && e.verified)
-        const anyVerified = emails.find((e) => e.verified)
-        primaryEmail = primaryVerified?.email || anyVerified?.email || primaryEmail
-      }
+    // Security (H3): Require a verified email directly from /user/emails;
+    // never trust unverified public profile user.email fallback
+    if (!emailsRes.ok) {
+      throw new Error('Failed to verify GitHub account email addresses')
+    }
+
+    const emails = await emailsRes.json()
+    let primaryEmail = null
+    if (Array.isArray(emails)) {
+      const primaryVerified = emails.find((e) => e?.primary && e?.verified && e?.email)
+      const anyVerified = emails.find((e) => e?.verified && e?.email)
+      primaryEmail = primaryVerified?.email || anyVerified?.email || null
     }
 
     if (!primaryEmail) {
@@ -113,6 +117,7 @@ class GitHubOAuthService {
       sub: String(user.id),
       id: String(user.id),
       email: primaryEmail,
+      email_verified: true,
       name: displayName,
       full_name: displayName,
       picture: user.avatar_url || null,

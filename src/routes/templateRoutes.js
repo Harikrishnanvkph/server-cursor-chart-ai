@@ -1,6 +1,6 @@
 import express from 'express';
-import { requireAdmin } from '../middleware/authMiddleware.js';
 import templateService from '../services/templateService.js';
+import { sanitizeFormatSkeleton } from '../utils/formatValidation.js';
 
 const router = express.Router();
 
@@ -60,11 +60,12 @@ router.post('/templates', async (req, res) => {
       return res.status(400).json({ error: 'Name and templateStructure are required' });
     }
     
+    const sanitizedStructure = sanitizeFormatSkeleton(templateStructure);
     const template = await templateService.createTemplate(
       userId,
       name,
       description,
-      templateStructure
+      sanitizedStructure
     );
     
     res.status(201).json(template);
@@ -87,8 +88,14 @@ router.patch('/templates/:id', async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    const updates = req.body;
-    
+    const updates = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    if (updates.templateStructure) {
+      updates.templateStructure = sanitizeFormatSkeleton(updates.templateStructure);
+    }
+    if (updates.template_structure) {
+      updates.template_structure = sanitizeFormatSkeleton(updates.template_structure);
+    }
+
     const template = await templateService.updateTemplate(id, userId, updates);
     res.json(template);
   } catch (error) {
@@ -139,24 +146,6 @@ router.patch('/templates/:id/visibility', async (req, res) => {
   } catch (error) {
     console.error('Error updating template visibility:', error);
     res.status(500).json({ error: 'Failed to update template visibility' });
-  }
-});
-
-// Set template official status (Admin only)
-router.patch('/templates/:id/official', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { isOfficial } = req.body;
-    
-    if (typeof isOfficial !== 'boolean') {
-      return res.status(400).json({ error: 'isOfficial must be a boolean' });
-    }
-    
-    const template = await templateService.setTemplateOfficial(id, isOfficial);
-    res.json(template);
-  } catch (error) {
-    console.error('Error updating template official status:', error);
-    res.status(500).json({ error: 'Failed to update template official status' });
   }
 });
 

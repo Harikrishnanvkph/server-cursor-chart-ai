@@ -11,7 +11,7 @@ const openrouterProcessor = createChartProcessor(createOpenRouterAdapter());
  * @param {Object} templateStructure - Template structure metadata for generating template text content
  * @returns {Promise<Object>} - Generated chart configuration
  */
-export async function generateChartDataWithOpenRouter(inputText, model = 'deepseek/deepseek-chat-v3-0324:free', templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
+export async function generateChartDataWithOpenRouter(inputText, model = 'openai/gpt-4o-mini', templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
   return await openrouterProcessor.generateChart(inputText, model, templateStructure, formatStructure, webSearch, searchProvider, options);
 }
 
@@ -28,7 +28,7 @@ export async function generateChartDataWithOpenRouter(inputText, model = 'deepse
  * @param {Object} options - Optional request options including AbortSignal
  * @returns {Promise<Object>} - Modified chart configuration
  */
-export async function modifyChartDataWithOpenRouter(inputText, currentChartState, messageHistory = [], model = 'deepseek/deepseek-chat-v3-0324:free', templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
+export async function modifyChartDataWithOpenRouter(inputText, currentChartState, messageHistory = [], model = 'openai/gpt-4o-mini', templateStructure = null, formatStructure = null, webSearch = false, searchProvider = null, options = {}) {
   return await openrouterProcessor.modifyChart(inputText, currentChartState, messageHistory, model, templateStructure, formatStructure, webSearch, searchProvider, options);
 }
 

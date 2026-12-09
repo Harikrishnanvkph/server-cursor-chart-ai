@@ -132,15 +132,16 @@ class SecureSessionStore {
           throw new Error('Failed to create user profile');
         }
       } else {
-        // Preserve existing full_name and avatar_url if already set; only fill missing values
+        // Preserve existing full_name, avatar_url, provider, and provider_id if already set
         const nextFullName = user.full_name || userData.name || userData.full_name || null;
         const nextAvatarUrl = user.avatar_url || userData.picture || null;
-        const nextProviderId = String(userData.sub || userData.id);
+        const nextProvider = user.provider || provider;
+        const nextProviderId = user.provider_id || String(userData.sub || userData.id);
 
         const needsUpdate =
           user.full_name !== nextFullName ||
           user.avatar_url !== nextAvatarUrl ||
-          user.provider !== provider ||
+          user.provider !== nextProvider ||
           user.provider_id !== nextProviderId;
 
         if (needsUpdate) {
@@ -149,7 +150,7 @@ class SecureSessionStore {
             .update({
               full_name: nextFullName,
               avatar_url: nextAvatarUrl,
-              provider: provider,
+              provider: nextProvider,
               provider_id: nextProviderId,
               updated_at: new Date().toISOString()
             })

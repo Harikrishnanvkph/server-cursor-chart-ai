@@ -1,6 +1,8 @@
 import '../env.js';
 import { supabaseAdminClient } from '../supabase/client.js';
-import { defaultFormats } from '../../../cursor_ai/lib/format-defaults.js';
+import { defaultFormats } from '../../../cursor_ai/lib/format-defaults';
+
+const DEFAULT_FORMAT_OWNER_ID = process.env.DEFAULT_FORMAT_OWNER_ID || process.env.ADMIN_USER_ID || '';
 
 async function syncFormats() {
   console.log(`Starting format sync: ${defaultFormats.length} default formats defined in code.`);
@@ -55,12 +57,17 @@ async function syncFormats() {
         updatedCount++;
       }
     } else {
+      if (!DEFAULT_FORMAT_OWNER_ID) {
+        console.error(`Skipping insert for "${f.name}": set DEFAULT_FORMAT_OWNER_ID or ADMIN_USER_ID in server/.env`);
+        continue;
+      }
+
       // Insert new record
       const { data: newRow, error: insertErr } = await supabaseAdminClient
         .from('format_blueprints')
         .insert({
           ...payload,
-          user_id: '7c4b06d4-c393-4db1-805d-189804ab8b33',
+          user_id: DEFAULT_FORMAT_OWNER_ID,
         })
         .select('id, name')
         .single();

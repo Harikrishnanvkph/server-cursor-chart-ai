@@ -561,9 +561,19 @@ function sanitizeFormatContent(rawBundle, chartResponse, dataContainer, formatSt
   if (stats.length === 0) {
     const firstDs = dataContainer.datasets[0];
     const dataArr = firstDs?.data || [];
-    if (dataArr.length > 0) {
-      const maxVal = Math.max(...dataArr);
-      const maxIdx = dataArr.indexOf(maxVal);
+    let maxVal = -Infinity;
+    let maxIdx = -1;
+    for (let i = 0; i < dataArr.length; i++) {
+      const entry = dataArr[i];
+      const rawVal = entry && typeof entry === 'object' ? (entry.y ?? entry.x) : entry;
+      if (rawVal === null || rawVal === undefined) continue;
+      const num = coerceToFiniteNumber(rawVal);
+      if (Number.isFinite(num) && num > maxVal) {
+        maxVal = num;
+        maxIdx = i;
+      }
+    }
+    if (maxIdx !== -1) {
       stats.push({
         value: String(maxVal),
         label: dataContainer.labels[maxIdx] || 'Top Value',
@@ -726,4 +736,13 @@ function sanitizeFormatContent(rawBundle, chartResponse, dataContainer, formatSt
   chartResponse.contentBank = contentBank;
 
   return bundle;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Validate standard UUID format before interpolating IDs into PostgREST `.or()` filters.
+ */
+export function isValidUuid(value) {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
 }

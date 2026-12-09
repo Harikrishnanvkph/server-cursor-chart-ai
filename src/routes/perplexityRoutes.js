@@ -1,11 +1,10 @@
 import express from 'express';
 import {
   generateChartDataWithPerplexity,
-  modifyChartDataWithPerplexity,
   getAvailablePerplexityModels,
   validatePerplexityApiKey
 } from '../services/perplexityService.js';
-import { canConsumeAiCredit, deductAiCredit, refundAiCredit } from '../services/subscriptionService.js';
+import { createProcessChartHandler } from '../controllers/processChartController.js';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -16,152 +15,12 @@ const router = express.Router();
  * POST /api/perplexity/process-chart
  * Process chart request using Perplexity AI
  */
-router.post('/process-chart', async (req, res) => {
-  let creditDeducted = false;
-  let deductDetails = null;
-  const userId = req.user?.user_id || req.user?.id;
-
-  try {
-    const {
-      input,
-      model = 'sonar-pro',
-      conversationId,
-      currentChartState,
-      messageHistory,
-      mode,
-      templateStructure,
-      formatStructure
-    } = req.body;
-
-    if (!input) {
-      return res.status(400).json({ error: 'Input text is required' });
-    }
-    if (!process.env.PERPLEXITY_API_KEY) {
-      return res.status(500).json({ error: 'Perplexity API key not configured' });
-    }
-
-    // Determine required AI credits: 1 for chart mode, 2 for template/format mode
-    const isTemplateMode =
-      mode === 'template' ||
-      Boolean(templateStructure && Object.keys(templateStructure).length > 0) ||
-      Boolean(formatStructure && Object.keys(formatStructure).length > 0);
-    const requiredCredits = isTemplateMode ? 2 : 1;
-
-    let updatedSubscription = null;
-    if (userId) {
-      const deductResult = await deductAiCredit(userId, requiredCredits);
-      if (!deductResult || deductResult.exhausted || deductResult.success === false) {
-        return res.status(403).json({
-          error: requiredCredits > 1
-            ? `Template mode requires ${requiredCredits} AI credits, but you have ${deductResult?.ai_credits_remaining ?? 0} remaining. Top up your AI credits to continue.`
-            : 'AI credit limit reached. Purchase an AI Credits pack to continue generating charts.',
-          code: 'AI_CREDITS_EXHAUSTED',
-          requiredCredits,
-          subscription: deductResult
-        });
-      }
-      creditDeducted = true;
-      deductDetails = {
-        free: deductResult.deducted_free || 0,
-        purchased: deductResult.deducted_purchased || 0,
-        bucket: deductResult.deducted_bucket || 'free',
-        amount: requiredCredits
-      };
-      updatedSubscription = deductResult;
-    }
-
-    let aiResponse;
-
-    // Determine if this is a modification or new chart
-    if (currentChartState && conversationId) {
-      aiResponse = await modifyChartDataWithPerplexity(input, currentChartState, messageHistory || [], model);
-    } else {
-      aiResponse = await generateChartDataWithPerplexity(input, model);
-    }
-
-    // Format response to match frontend expectations
-    const result = {
-      chartType: aiResponse.chartType,
-      chartData: aiResponse.chartData || aiResponse.data,
-      chartConfig: aiResponse.chartConfig || aiResponse.options,
-      user_message: aiResponse.user_message || `Chart ${currentChartState ? 'modified' : 'generated'} using Perplexity AI (${model})`,
-      action: aiResponse.action || (currentChartState ? 'modify' : 'create'),
-      changes: aiResponse.changes || [],
-      suggestions: aiResponse.suggestions || [],
-      service: 'perplexity',
-      _metadata: aiResponse._metadata,
-      subscription: updatedSubscription
-    };
-
-    // Validate that we have the minimum required data
-    if (!result.chartType || !result.chartData) {
-      console.error('Validation failed:', {
-        chartType: result.chartType,
-        hasChartData: !!result.chartData,
-        chartDataKeys: result.chartData ? Object.keys(result.chartData) : 'null'
-      });
-      throw new Error('AI response missing required chart data - please try a different request');
-    }
-
-    res.json(result);
-
-  } catch (error) {
-    console.error('Error processing Perplexity chart request:', {
-      message: error.message,
-      stack: error.stack,
-      input: req.body.input?.substring(0, 100) + '...',  // Log first 100 chars of input for debugging
-      model: req.body.model || 'sonar-pro',
-      timestamp: new Date().toISOString()
-    });
-
-    if (creditDeducted && userId) {
-      try {
-        await refundAiCredit(userId, deductDetails || 'free');
-      } catch (refundErr) {
-        console.error('Failed to refund AI credit after error:', refundErr.message);
-      }
-    }
-
-    // Provide more specific error messages based on error type
-    let errorMessage = 'Failed to process chart request with Perplexity';
-    let details = error.message;
-    let statusCode = 500;
-
-    if (error.message?.includes('Empty response')) {
-      errorMessage = 'Perplexity AI returned empty response';
-      details = 'This might be due to rate limiting or service issues. Try using Google Gemini instead.';
-      statusCode = 503; // Service Unavailable
-    } else if (error.message?.includes('timeout')) {
-      errorMessage = 'Request timed out';
-      details = 'The Perplexity AI service took too long to respond. Try using Google Gemini instead.';
-      statusCode = 504; // Gateway Timeout
-    } else if (error.message?.includes('API key')) {
-      errorMessage = 'Perplexity API configuration error';
-      details = 'Please contact support if this persists.';
-      statusCode = 401; // Unauthorized
-    } else if (error.message?.includes('rate limit')) {
-      errorMessage = 'Perplexity API rate limit exceeded';
-      details = 'Please wait a moment before trying again, or use Google Gemini instead.';
-      statusCode = 429; // Too Many Requests
-    } else if (error.message?.includes('JSON')) {
-      errorMessage = 'Perplexity AI returned invalid response format';
-      details = 'The AI service returned malformed data. Try rephrasing your request or use Google Gemini instead.';
-      statusCode = 422; // Unprocessable Entity
-    } else if (error.message?.includes('truncated') || error.message?.includes('length limits')) {
-      errorMessage = 'Perplexity response was truncated';
-      details = 'The response exceeded token limits. Try a simpler request or use Google Gemini instead.';
-      statusCode = 413; // Payload Too Large
-    }
-
-    res.status(statusCode).json({
-      error: errorMessage,
-      details: details,
-      service: 'perplexity',
-      fallback_suggestion: 'Try using Google Gemini AI service instead',
-      timestamp: new Date().toISOString()
-    });
-  }
-});
+router.post('/process-chart', createProcessChartHandler({
+  fixedService: 'perplexity',
+  defaultModel: 'sonar-pro',
+  includeSuggestions: true,
+  preserveModificationConfig: true
+}));
 
 /**
  * GET /api/perplexity/models

@@ -1,12 +1,11 @@
 import express from 'express';
 import {
   generateChartDataWithOpenRouter,
-  modifyChartDataWithOpenRouter,
   getAvailableOpenRouterModels,
   validateOpenRouterApiKey,
   getOpenRouterAccountInfo
 } from '../services/openrouterService.js';
-import { canConsumeAiCredit, deductAiCredit, refundAiCredit } from '../services/subscriptionService.js';
+import { createProcessChartHandler } from '../controllers/processChartController.js';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -17,103 +16,12 @@ const router = express.Router();
  * POST /api/openrouter/process-chart
  * Process chart request using OpenRouter AI
  */
-//moonshotai/kimi-k2:free
-//deepseek/deepseek-chat-v3-0324:free
-router.post('/process-chart', async (req, res) => {
-  let creditDeducted = false;
-  let deductDetails = null;
-  const userId = req.user?.user_id || req.user?.id;
-
-  try {
-    const {
-      input,
-      model = 'deepseek/deepseek-chat-v3-0324:free',
-      conversationId,
-      currentChartState,
-      messageHistory,
-      mode,
-      templateStructure,
-      formatStructure
-    } = req.body;
-
-    if (!input) {
-      return res.status(400).json({ error: 'Input text is required' });
-    }
-
-    if (!process.env.OPENROUTER_API_KEY) {
-      return res.status(500).json({ error: 'OpenRouter API key not configured' });
-    }
-
-    // Determine required AI credits: 1 for chart mode, 2 for template/format mode
-    const isTemplateMode =
-      mode === 'template' ||
-      Boolean(templateStructure && Object.keys(templateStructure).length > 0) ||
-      Boolean(formatStructure && Object.keys(formatStructure).length > 0);
-    const requiredCredits = isTemplateMode ? 2 : 1;
-
-    let updatedSubscription = null;
-    if (userId) {
-      const deductResult = await deductAiCredit(userId, requiredCredits);
-      if (!deductResult || deductResult.exhausted || deductResult.success === false) {
-        return res.status(403).json({
-          error: requiredCredits > 1
-            ? `Template mode requires ${requiredCredits} AI credits, but you have ${deductResult?.ai_credits_remaining ?? 0} remaining. Top up your AI credits to continue.`
-            : 'AI credit limit reached. Purchase an AI Credits pack to continue generating charts.',
-          code: 'AI_CREDITS_EXHAUSTED',
-          requiredCredits,
-          subscription: deductResult
-        });
-      }
-      creditDeducted = true;
-      deductDetails = {
-        free: deductResult.deducted_free || 0,
-        purchased: deductResult.deducted_purchased || 0,
-        bucket: deductResult.deducted_bucket || 'free',
-        amount: requiredCredits
-      };
-      updatedSubscription = deductResult;
-    }
-
-    let aiResponse;
-
-    // Determine if this is a modification or new chart
-    if (currentChartState && conversationId) {
-      aiResponse = await modifyChartDataWithOpenRouter(input, currentChartState, messageHistory || [], model);
-    } else {
-      aiResponse = await generateChartDataWithOpenRouter(input, model);
-    }
-
-    // Format response to match frontend expectations
-    const result = {
-      chartType: aiResponse.chartType,
-      chartData: aiResponse.data || aiResponse.chartData,
-      chartConfig: aiResponse.options || aiResponse.chartConfig,
-      user_message: aiResponse.user_message || `Chart generated using OpenRouter AI (${model})`,
-      action: aiResponse.action || 'create',
-      changes: aiResponse.changes || [],
-      suggestions: aiResponse.suggestions || [],
-      service: 'openrouter',
-      _metadata: aiResponse._metadata,
-      subscription: updatedSubscription
-    };
-
-    res.json(result);
-
-  } catch (error) {
-    console.error('Error processing OpenRouter chart request:', error);
-    if (creditDeducted && userId) {
-      try {
-        await refundAiCredit(userId, deductDetails || 'free');
-      } catch (refundErr) {
-        console.error('Failed to refund AI credit after error:', refundErr.message);
-      }
-    }
-    res.status(500).json({
-      error: 'Failed to process chart request with OpenRouter',
-      details: error.message
-    });
-  }
-});
+router.post('/process-chart', createProcessChartHandler({
+  fixedService: 'openrouter',
+  defaultModel: 'openai/gpt-4o-mini',
+  includeSuggestions: true,
+  preserveModificationConfig: true
+}));
 
 /**
  * GET /api/openrouter/models

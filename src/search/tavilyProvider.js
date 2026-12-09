@@ -67,9 +67,14 @@ Snippet: ${content}`;
         .join('\n\n');
 
       let imageSection = '';
-      if (data.images && data.images.length > 0) {
-        imageSection = '\n\n[Search Results Image Links (Direct Image URLs)]\n' + 
-          data.images.map(img => typeof img === 'string' ? `- ${img}` : `- ${img.url || img}`).join('\n');
+      const validImages = Array.isArray(data.images)
+        ? data.images
+            .map(img => (typeof img === 'string' ? img : img?.url))
+            .filter(u => typeof u === 'string' && /^https?:\/\//i.test(u))
+        : [];
+      if (validImages.length > 0) {
+        imageSection = '\n\n[Search Results Image Links (Direct Image URLs)]\n' +
+          validImages.map(u => `- ${u}`).join('\n');
       }
 
       return answerSection + formattedResults + imageSection;

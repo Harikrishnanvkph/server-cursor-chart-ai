@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import fetch from 'node-fetch';
 
 const DODO_API_KEY = process.env.DODO_PAYMENTS_API_KEY;
-const DODO_WEBHOOK_SECRET = process.env.DODO_PAYMENTS_WEBHOOK_SECRET;
 const DODO_ENVIRONMENT = process.env.DODO_PAYMENTS_ENVIRONMENT || 'test'; // 'test' | 'live'
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
 

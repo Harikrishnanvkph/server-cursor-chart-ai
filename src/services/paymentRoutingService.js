@@ -84,6 +84,7 @@ export async function recordPaymentTransaction({
   customerEmail = null,
   customerCountry = null,
   metadata = {},
+  throwOnError = process.env.NODE_ENV === 'production',
 }) {
   try {
     const resolvedPackId = resolvePackId(packId, planTier);
@@ -112,12 +113,18 @@ export async function recordPaymentTransaction({
       .single();
 
     if (error) {
+      if (throwOnError) {
+        throw new Error(`Could not record payment transaction: ${error.message}`);
+      }
       console.warn('Could not record payment transaction to Supabase:', error.message);
       return { id: 'temp_' + Date.now(), status };
     }
 
     return data;
   } catch (err) {
+    if (throwOnError) {
+      throw err;
+    }
     console.error('Error recording payment transaction:', err);
     return { id: 'temp_' + Date.now(), status };
   }
@@ -126,22 +133,32 @@ export async function recordPaymentTransaction({
 /**
  * Update payment transaction status
  */
-export async function updatePaymentTransaction(identifier, updates) {
+export async function updatePaymentTransaction(identifier = {}, updates = {}) {
   try {
+    const rowId = updates?.id || identifier?.id;
+    const gatewayOrderId = identifier?.gatewayOrderId;
+    const gatewayPaymentId = identifier?.gatewayPaymentId;
+
+    if (!rowId && !gatewayOrderId && !gatewayPaymentId) {
+      console.warn('Refusing to update payment_transactions without a transaction identifier');
+      return [];
+    }
+
+    const { id: _ignoredId, ...safeUpdates } = updates || {};
     let query = supabaseAdminClient.from('payment_transactions').update({
-      ...updates,
+      ...safeUpdates,
       updated_at: new Date().toISOString(),
     });
 
-    if (updates.id) {
-      query = query.eq('id', updates.id);
-    } else if (identifier.gatewayOrderId) {
-      query = query.eq('gateway_order_id', identifier.gatewayOrderId);
-    } else if (identifier.gatewayPaymentId) {
-      query = query.eq('gateway_payment_id', identifier.gatewayPaymentId);
+    if (rowId) {
+      query = query.eq('id', rowId);
+    } else if (gatewayOrderId) {
+      query = query.eq('gateway_order_id', gatewayOrderId);
+    } else if (gatewayPaymentId) {
+      query = query.eq('gateway_payment_id', gatewayPaymentId);
     }
 
-    if (identifier.userId) {
+    if (identifier?.userId) {
       query = query.eq('user_id', identifier.userId);
     }
 

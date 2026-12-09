@@ -7,6 +7,47 @@ import formatService from '../services/formatService.js';
 import { supabaseAdminClient } from '../supabase/client.js';
 import { canSaveCloudChart } from '../services/subscriptionService.js';
 import { sanitizeSvgContent } from '../utils/formatValidation.js';
+import { isValidUuid } from '../utils/validators.js';
+
+function escapeRegexLiteral(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildAssetMatcher(storagePath, imageUrl) {
+  const candidates = [storagePath, imageUrl]
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+
+  if (candidates.length === 0) return () => false;
+
+  const patterns = candidates.map(
+    (c) => new RegExp(`(?:^|["'(\\s/])${escapeRegexLiteral(c)}(?:$|[?#"')\\s])`)
+  );
+
+  const checkValue = (val) => {
+    if (!val) return false;
+    if (typeof val === 'string') {
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        if (val === c || val.startsWith(c + '?') || val.startsWith(c + '#') || patterns[i].test(val)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(val)) {
+      return val.some((item) => checkValue(item));
+    }
+    if (typeof val === 'object') {
+      for (const key of Object.keys(val)) {
+        if (checkValue(val[key])) return true;
+      }
+    }
+    return false;
+  };
+
+  return checkValue;
+}
 
 export { sanitizeSvgContent };
 
@@ -33,7 +74,8 @@ router.get('/conversations', async (req, res) => {
     const { limit = 50 } = req.query;
     const userId = req.user.id;
 
-    const conversations = await chartDataService.getUserConversations(userId, parseInt(limit));
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
+    const conversations = await chartDataService.getUserConversations(userId, safeLimit);
     res.json(conversations);
   } catch (error) {
     console.error('Error fetching conversations:', error);
@@ -48,6 +90,9 @@ router.get('/conversations/:id', async (req, res) => {
     const userId = req.user.id;
 
     const conversation = await chartDataService.getConversationById(id, userId);
+    if (!conversation) {
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
     res.json(conversation);
   } catch (error) {
     console.error('Error fetching conversation:', error);
@@ -65,7 +110,23 @@ router.post('/conversations', async (req, res) => {
       return res.status(400).json({ error: 'Title is required' });
     }
 
-    // Check cloud chart limit (5 permanent Free + any active Cloud Credits packs)
+    const atomicResult = await chartDataService.createConversationAtomic(userId, title, description);
+    if (atomicResult.usedRpc) {
+      if (!atomicResult.allowed) {
+        return res.status(403).json({
+          error: `Cloud save limit reached (${atomicResult.saved_charts_count}/${atomicResult.cloud_charts_limit} saved charts). Purchase a Cloud Credits pack (+10 or +15 saves) or delete unused charts in your Board.`,
+          code: 'CLOUD_SAVE_LIMIT_REACHED',
+          subscription: {
+            saved_charts_count: atomicResult.saved_charts_count,
+            cloud_charts_limit: atomicResult.cloud_charts_limit,
+            cloud_charts_remaining: Math.max(0, atomicResult.cloud_charts_limit - atomicResult.saved_charts_count),
+          },
+        });
+      }
+      return res.status(201).json(atomicResult.conversation);
+    }
+
+    // Fallback when migration 20261206000000 hasn't been applied yet
     const saveCheck = await canSaveCloudChart(userId);
     if (!saveCheck.allowed) {
       return res.status(saveCheck.unavailable ? 503 : 403).json({
@@ -138,7 +199,7 @@ router.get('/conversations/:id/messages', async (req, res) => {
       .select('id')
       .eq('id', id)
       .eq('user_id', userId)
-      .single();
+      .maybeSingle();
 
     if (convError || !conversation) {
       // Return empty array instead of error for missing/deleted conversations
@@ -146,7 +207,8 @@ router.get('/conversations/:id/messages', async (req, res) => {
       return res.json([]);
     }
 
-    const messages = await chartDataService.getConversationMessages(id, parseInt(limit));
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 200);
+    const messages = await chartDataService.getConversationMessages(id, safeLimit);
     res.json(messages || []);
   } catch (error) {
     console.error('❌ Error fetching messages:', error.message);
@@ -345,7 +407,8 @@ router.get('/conversations/:id/chart-history', async (req, res) => {
       return res.status(403).json({ error: 'Unauthorized: conversation does not belong to user' });
     }
 
-    const history = await chartDataService.getChartHistory(id, parseInt(limit));
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 100);
+    const history = await chartDataService.getChartHistory(id, safeLimit);
     res.json(history);
   } catch (error) {
     console.error('Error fetching chart history:', error);
@@ -539,7 +602,17 @@ router.post('/upload-image', async (req, res) => {
     let processedBuffer = buffer;
 
     if (isSvg) {
-      const sanitizedSvg = sanitizeSvgContent(buffer.toString('utf8'));
+      const rawSvg = buffer.toString('utf8');
+      if (
+        /<!ENTITY|<!DOCTYPE[^>\[]*\[|<\?xml-stylesheet/i.test(rawSvg) ||
+        (/<!DOCTYPE\b/i.test(rawSvg) && !/<!DOCTYPE\s+svg\b/i.test(rawSvg))
+      ) {
+        return res.status(400).json({ error: 'Unsafe SVG prolog constructs are not allowed' });
+      }
+      const sanitizedSvg = sanitizeSvgContent(rawSvg);
+      if (!/<svg\b[^>]*>/i.test(sanitizedSvg)) {
+        return res.status(400).json({ error: 'Uploaded file is not a valid SVG document' });
+      }
       processedBuffer = Buffer.from(sanitizedSvg, 'utf8');
     } else {
       // Apply compression logic & verify valid raster image via sharp (lazy-loaded)
@@ -643,6 +716,11 @@ router.post('/upload-image', async (req, res) => {
 
     if (dbError) {
       console.error('Error inserting user image tracking record:', dbError);
+      try {
+        await supabaseAdminClient.storage.from(bucketName).remove([storagePath]);
+      } catch (cleanupErr) {
+        console.warn('Failed to roll back uploaded image after DB error:', cleanupErr?.message);
+      }
       throw dbError;
     }
 
@@ -661,6 +739,19 @@ router.post('/upload-image', async (req, res) => {
 router.get('/my-images', async (req, res) => {
   try {
     const userId = req.user.id;
+    const hasPagination = req.query.limit !== undefined || req.query.offset !== undefined;
+    const safeLimit = hasPagination ? Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200) : null;
+    const safeOffset = hasPagination ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
+
+    let imagesQuery = supabaseAdminClient
+      .from('user_uploaded_images')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (safeLimit !== null) {
+      imagesQuery = imagesQuery.range(safeOffset, safeOffset + safeLimit - 1);
+    }
 
     // 1. Run all 4 independent user-scoped queries in parallel instead of sequentially
     const [
@@ -669,11 +760,7 @@ router.get('/my-images', async (req, res) => {
       { data: templates, error: templatesError },
       { data: formats, error: formatsError }
     ] = await Promise.all([
-      supabaseAdminClient
-        .from('user_uploaded_images')
-        .select('*')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: false }),
+      imagesQuery,
       supabaseAdminClient
         .from('conversations')
         .select('id, title')
@@ -710,50 +797,32 @@ router.get('/my-images', async (req, res) => {
       snapshots = snaps || [];
     }
 
-    // 5. Pre-stringify entities ONCE to avoid O(N×M) repeated serialization
-    const snapSearchData = snapshots.map(snap => ({
-      snap,
-      searchStr: JSON.stringify({ chart_config: snap.chart_config, template_structure: snap.template_structure })
-    }));
-    const tplSearchData = (templates || []).map(tpl => ({
-      tpl,
-      searchStr: JSON.stringify(tpl.template_structure)
-    }));
-    const fmtSearchData = (formats || []).map(fmt => ({
-      fmt,
-      searchStr: JSON.stringify({ skeleton: fmt.skeleton, thumbnail_url: fmt.thumbnail_url })
-    }));
+    const convTitleMap = new Map((conversations || []).map((c) => [c.id, c]));
 
-    // Build usage mappings for each image using pre-computed strings (match unique storage path or full URL)
+    // Build usage mappings for each image using structured boundary matching
     const imagesWithMappings = images.map(img => {
-      const storagePath = img.image_path;
-      const imageUrl = img.image_url;
-      const matchesImage = (str) =>
-        (storagePath && str.includes(storagePath)) || (imageUrl && str.includes(imageUrl));
+      const matchesAsset = buildAssetMatcher(img.image_path, img.image_url);
 
-      // Find mapped charts
       const mappedCharts = [];
-      snapSearchData.forEach(({ snap, searchStr }) => {
-        if (matchesImage(searchStr)) {
-          const conv = conversations.find(c => c.id === snap.conversation_id);
+      snapshots.forEach((snap) => {
+        if (matchesAsset(snap.chart_config) || matchesAsset(snap.template_structure)) {
+          const conv = convTitleMap.get(snap.conversation_id);
           if (conv) {
             mappedCharts.push({ id: conv.id, title: conv.title, snapshotId: snap.id });
           }
         }
       });
 
-      // Find mapped templates
       const mappedTemplates = [];
-      tplSearchData.forEach(({ tpl, searchStr }) => {
-        if (matchesImage(searchStr)) {
+      (templates || []).forEach((tpl) => {
+        if (matchesAsset(tpl.template_structure)) {
           mappedTemplates.push({ id: tpl.id, name: tpl.name });
         }
       });
 
-      // Find mapped formats
       const mappedFormats = [];
-      fmtSearchData.forEach(({ fmt, searchStr }) => {
-        if (matchesImage(searchStr)) {
+      (formats || []).forEach((fmt) => {
+        if (matchesAsset(fmt.skeleton) || matchesAsset(fmt.thumbnail_url)) {
           mappedFormats.push({ id: fmt.id, name: fmt.name });
         }
       });
@@ -781,47 +850,62 @@ router.delete('/my-images/:id', async (req, res) => {
     const { id } = req.params;
     const userId = req.user.id;
 
+    if (!isValidUuid(id)) {
+      return res.status(400).json({ error: 'Invalid image ID' });
+    }
+
     // 1. Fetch image record and verify ownership
     const { data: img, error: imgError } = await supabaseAdminClient
       .from('user_uploaded_images')
       .select('*')
-      .eq('id', id)
+      .eq('id', id.trim())
       .eq('user_id', userId)
-      .single();
+      .maybeSingle();
 
-    if (imgError || !img) {
+    if (imgError) throw imgError;
+    if (!img) {
       return res.status(404).json({ error: 'Image not found or unauthorized' });
     }
 
-    const storagePath = img.image_path;
-    const imageUrl = img.image_url;
-    const matchesImage = (str) =>
-      (storagePath && str.includes(storagePath)) || (imageUrl && str.includes(imageUrl));
+    const matchesAsset = buildAssetMatcher(img.image_path, img.image_url);
 
-    // 2. Identify all associated charts (conversations)
-    const { data: conversations, error: convsError } = await supabaseAdminClient
-      .from('conversations')
-      .select('id, title')
-      .eq('user_id', userId)
-      .eq('is_active', true);
+    // 2. Fetch active conversations, templates, and formats in parallel
+    const [
+      { data: conversations, error: convsError },
+      { data: templates, error: templatesError },
+      { data: formats, error: formatsError }
+    ] = await Promise.all([
+      supabaseAdminClient
+        .from('conversations')
+        .select('id, title')
+        .eq('user_id', userId)
+        .eq('is_active', true),
+      supabaseAdminClient
+        .from('user_templates')
+        .select('id, name, template_structure')
+        .eq('user_id', userId),
+      supabaseAdminClient
+        .from('format_blueprints')
+        .select('id, name, skeleton, thumbnail_url')
+        .eq('user_id', userId)
+    ]);
 
     if (convsError) throw convsError;
+    if (templatesError) throw templatesError;
+    if (formatsError) throw formatsError;
 
     const conversationsToDelete = [];
     if (conversations && conversations.length > 0) {
       const convIds = conversations.map(c => c.id);
-      const { data: snaps } = await supabaseAdminClient
+      const { data: snaps, error: snapsError } = await supabaseAdminClient
         .from('chart_snapshots')
         .select('id, conversation_id, chart_config, template_structure')
         .in('conversation_id', convIds)
         .eq('is_current', true);
+      if (snapsError) throw snapsError;
 
       (snaps || []).forEach(snap => {
-        const snapString = JSON.stringify({
-          chart_config: snap.chart_config,
-          template_structure: snap.template_structure
-        });
-        if (matchesImage(snapString)) {
+        if (matchesAsset(snap.chart_config) || matchesAsset(snap.template_structure)) {
           if (!conversationsToDelete.includes(snap.conversation_id)) {
             conversationsToDelete.push(snap.conversation_id);
           }
@@ -829,90 +913,70 @@ router.delete('/my-images/:id', async (req, res) => {
       });
     }
 
-    // 3. Identify all associated templates
-    const { data: templates, error: templatesError } = await supabaseAdminClient
-      .from('user_templates')
-      .select('id, name, template_structure')
-      .eq('user_id', userId);
+    const templatesToDelete = (templates || [])
+      .filter((tpl) => matchesAsset(tpl.template_structure))
+      .map((tpl) => tpl.id);
 
-    if (templatesError) throw templatesError;
+    const formatsToDelete = (formats || [])
+      .filter((fmt) => matchesAsset(fmt.skeleton) || matchesAsset(fmt.thumbnail_url))
+      .map((fmt) => fmt.id);
 
-    const templatesToDelete = [];
-    templates.forEach(tpl => {
-      const tplString = JSON.stringify(tpl.template_structure);
-      if (matchesImage(tplString)) {
-        templatesToDelete.push(tpl.id);
-      }
+    // 3. Cascade delete dependent DB resources first so partial failures never orphan tracking rows
+    const deletedCharts = [];
+    const deletedTemplates = [];
+    const deletedFormats = [];
+
+    const convResults = await Promise.allSettled(
+      conversationsToDelete.map(async (convId) => {
+        const conv = conversations.find(c => c.id === convId);
+        await chartDataService.deleteConversation(convId, userId);
+        return conv ? conv.title : convId;
+      })
+    );
+    convResults.forEach((r, idx) => {
+      if (r.status === 'fulfilled') deletedCharts.push(r.value);
+      else console.error(`Failed to cascade delete conversation ${conversationsToDelete[idx]}:`, r.reason);
     });
 
-    // 4. Identify all associated formats
-    const { data: formats, error: formatsError } = await supabaseAdminClient
-      .from('format_blueprints')
-      .select('id, name, skeleton, thumbnail_url')
-      .eq('user_id', userId);
-
-    if (formatsError) throw formatsError;
-
-    const formatsToDelete = [];
-    formats.forEach(fmt => {
-      const fmtString = JSON.stringify({ skeleton: fmt.skeleton, thumbnail_url: fmt.thumbnail_url });
-      if (matchesImage(fmtString)) {
-        formatsToDelete.push(fmt.id);
-      }
+    const tplResults = await Promise.allSettled(
+      templatesToDelete.map(async (tplId) => {
+        const tpl = templates.find(t => t.id === tplId);
+        await templateService.deleteTemplate(tplId, userId, req.user?.is_admin === true);
+        return tpl ? tpl.name : tplId;
+      })
+    );
+    tplResults.forEach((r, idx) => {
+      if (r.status === 'fulfilled') deletedTemplates.push(r.value);
+      else console.error(`Failed to cascade delete template ${templatesToDelete[idx]}:`, r.reason);
     });
 
-    // 5. Delete physical image file from Supabase Storage
+    const fmtResults = await Promise.allSettled(
+      formatsToDelete.map(async (fmtId) => {
+        const fmt = formats.find(f => f.id === fmtId);
+        await formatService.deleteFormat(fmtId, userId, req.user?.is_admin === true);
+        return fmt ? fmt.name : fmtId;
+      })
+    );
+    fmtResults.forEach((r, idx) => {
+      if (r.status === 'fulfilled') deletedFormats.push(r.value);
+      else console.error(`Failed to cascade delete format ${formatsToDelete[idx]}:`, r.reason);
+    });
+
+    // 4. Delete image tracking record & storage object cleanly
+    const { error: dbDeleteError } = await supabaseAdminClient
+      .from('user_uploaded_images')
+      .delete()
+      .eq('id', id.trim())
+      .eq('user_id', userId);
+
+    if (dbDeleteError) throw dbDeleteError;
+
     const { error: storageError } = await supabaseAdminClient.storage
       .from('format-assets')
       .remove([img.image_path]);
 
     if (storageError) {
       console.warn('[StorageCleanup] Failed to delete image file from storage:', storageError);
-      // We continue deleting database records even if storage file delete fails
-    }
-
-    // 6. Delete image record from database
-    const { error: dbDeleteError } = await supabaseAdminClient
-      .from('user_uploaded_images')
-      .delete()
-      .eq('id', id);
-
-    if (dbDeleteError) throw dbDeleteError;
-
-    // 7. Cascade delete associated charts/conversations
-    const deletedCharts = [];
-    for (const convId of conversationsToDelete) {
-      try {
-        const conv = conversations.find(c => c.id === convId);
-        await chartDataService.deleteConversation(convId, userId);
-        deletedCharts.push(conv ? conv.title : convId);
-      } catch (err) {
-        console.error(`Failed to cascade delete conversation ${convId}:`, err);
-      }
-    }
-
-    // 8. Cascade delete associated templates
-    const deletedTemplates = [];
-    for (const tplId of templatesToDelete) {
-      try {
-        const tpl = templates.find(t => t.id === tplId);
-        await templateService.deleteTemplate(tplId, userId, req.user?.is_admin === true);
-        deletedTemplates.push(tpl ? tpl.name : tplId);
-      } catch (err) {
-        console.error(`Failed to cascade delete template ${tplId}:`, err);
-      }
-    }
-
-    // 9. Cascade delete associated formats
-    const deletedFormats = [];
-    for (const fmtId of formatsToDelete) {
-      try {
-        const fmt = formats.find(f => f.id === fmtId);
-        await formatService.deleteFormat(fmtId, userId, req.user?.is_admin === true);
-        deletedFormats.push(fmt ? fmt.name : fmtId);
-      } catch (err) {
-        console.error(`Failed to cascade delete format ${fmtId}:`, err);
-      }
     }
 
     res.json({

@@ -3,6 +3,7 @@ import {
   extractStoragePaths,
   filterUnreferencedStoragePaths,
 } from '../utils/formatValidation.js';
+import { isValidUuid } from '../utils/validators.js';
 
 class FormatService {
 
@@ -23,11 +24,11 @@ class FormatService {
         .order('sort_order', { ascending: true })
         .order('created_at', { ascending: false });
 
-      if (userId) {
+      if (isValidUuid(userId)) {
         // Return official + public + user's own formats
-        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId}`);
+        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId.trim()}`);
       } else {
-        // Unauthenticated: only official formats
+        // Unauthenticated or invalid UUID: only official formats
         query = query.eq('is_official', true);
       }
 
@@ -37,6 +38,27 @@ class FormatService {
       return data || [];
     } catch (error) {
       console.error('Error fetching formats:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Get every format blueprint for the administrator publishing console.
+   * Call this only from an endpoint protected by requireAdmin.
+   * @returns {Promise<Array>} Array of format blueprints
+   */
+  async getAllFormatsForAdmin() {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('format_blueprints')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: false });
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error('Error fetching all formats for admin:', error);
       throw error;
     }
   }
@@ -89,15 +111,17 @@ class FormatService {
    * @param {string|null} userId - User ID for authorization
    * @returns {Promise<Object>} Format blueprint
    */
-  async getFormatById(formatId, userId = null) {
+  async getFormatById(formatId, userId = null, isAdmin = false) {
     try {
       let query = supabaseAdminClient
         .from('format_blueprints')
         .select('*')
         .eq('id', formatId);
 
-      if (userId) {
-        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId}`);
+      if (isAdmin) {
+        // Admins can open any blueprint in the publishing console.
+      } else if (isValidUuid(userId)) {
+        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId.trim()}`);
       } else {
         query = query.eq('is_official', true);
       }

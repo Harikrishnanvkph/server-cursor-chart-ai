@@ -370,12 +370,11 @@ export async function getUserSubscription(userId, options = {}) {
     }
 
     const tier = profile.subscription_tier || 'free';
-    const tierConfigLimit = TIER_CONFIG[tier]?.aiCreditsLimit || freeAiLimit;
 
     // Total AI limit is Free Monthly Allowance (10) + Total Purchased Credits Ever Granted
-    // It NEVER shrinks as credits are consumed!
+    // It NEVER shrinks as credits are consumed, and Cloud-only packs do not inflate AI limits.
     const totalAiLimit = Math.max(
-      totalPurchasedAiGranted > 0 ? (freeAiLimit + totalPurchasedAiGranted) : tierConfigLimit,
+      freeAiLimit + totalPurchasedAiGranted,
       totalAiRemaining
     );
 
@@ -486,8 +485,7 @@ export async function deductAiCredit(userId, amount = 1) {
       const purchasedRemaining = Math.max(0, Number(row.out_purchased_remaining) || 0);
       const totalRemaining = freeRemaining + purchasedRemaining;
 
-      const sub = await getUserSubscription(userId);
-      const baseState = sub || {
+      const merged = {
         subscription_tier: 'free',
         free_ai_credits_limit: freeLimit,
         ai_credits_limit: freeLimit + purchasedRemaining,
@@ -498,13 +496,7 @@ export async function deductAiCredit(userId, amount = 1) {
         saved_charts_count: 0,
         cloud_charts_remaining: FREE_BASELINE.permanentCloudCredits,
         first_ai_bonus_claimed: false,
-        credits_reset_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      };
-
-      const merged = {
-        ...baseState,
         free_ai_credits_used: freeUsed,
-        free_ai_credits_limit: freeLimit,
         free_ai_credits_remaining: freeRemaining,
         purchased_ai_credits: purchasedRemaining,
         ai_credits_used: freeUsed,
@@ -801,7 +793,80 @@ export async function fulfillCreditPackPurchase({
   const idempotencyKey = orderId || paymentId || transactionId || `tx_${Date.now()}`;
   const nowIso = new Date().toISOString();
 
-  // 1. Atomic conditional claim on payment_transactions BEFORE mutating wallet/credits
+  // 0. Preferred atomic Postgres RPC path (`fulfill_payment_pack`) with FOR UPDATE row locks
+  try {
+    const { data: rpcRows, error: rpcErr } = await supabaseAdminClient.rpc('fulfill_payment_pack', {
+      p_user_id: userId,
+      p_pack_id: normalizedPackId,
+      p_gateway: gateway || 'dodo',
+      p_country_code: countryCode || 'GLOBAL',
+      p_currency: currency || 'USD',
+      p_order_id: orderId || null,
+      p_payment_id: paymentId || null,
+      p_transaction_id: transactionId || null,
+      p_ai_credits: pack.category === 'ai' ? pack.aiCredits : 0,
+      p_cloud_credits: pack.category === 'cloud' ? pack.cloudCredits : 0,
+      p_bonus_cloud_credits: FREE_BASELINE.firstAiPurchaseCloudBonus,
+      p_validity_months: pack.validityMonths || 2,
+      p_badge: pack.badge || 'lite',
+    });
+
+    if (!rpcErr && Array.isArray(rpcRows) && rpcRows[0]) {
+      const row = rpcRows[0];
+      if (!row.success) {
+        throw new Error('Failed to lock user profile for payment fulfillment');
+      }
+
+      const updatedSub = await getUserSubscription(userId);
+      if (row.already_fulfilled) {
+        return {
+          ...updatedSub,
+          alreadyFulfilled: true,
+          packId: normalizedPackId,
+        };
+      }
+
+      return {
+        ...updatedSub,
+        packId: normalizedPackId,
+        packName: pack.name,
+        grantSummary: {
+          packId: normalizedPackId,
+          aiCreditsAdded: Number(row.out_ai_credits_added) || 0,
+          permanentCloudBonusAdded: Number(row.out_permanent_cloud_bonus_added) || 0,
+          temporaryCloudCreditsAdded: Number(row.out_temporary_cloud_credits_added) || 0,
+          expiresAt: row.out_expires_at || null,
+        },
+      };
+    }
+
+    const isMissingRpc =
+      rpcErr &&
+      (rpcErr.code === '42883' ||
+        rpcErr.code === 'PGRST202' ||
+        rpcErr.code === '42703' ||
+        /could not find the function|does not exist/i.test(String(rpcErr.message || '')));
+
+    if (rpcErr?.code === '23505') {
+      const existingSub = await getUserSubscription(userId);
+      return {
+        ...existingSub,
+        alreadyFulfilled: true,
+        packId: normalizedPackId,
+      };
+    }
+
+    if (rpcErr && !isMissingRpc) {
+      throw new Error(`Atomic fulfill_payment_pack RPC error: ${rpcErr.message}`);
+    }
+  } catch (atomicErr) {
+    if (atomicErr?.message?.startsWith('Atomic fulfill_payment_pack') || atomicErr?.message?.startsWith('Failed to lock')) {
+      throw atomicErr;
+    }
+    throw atomicErr;
+  }
+
+  // 1. Fallback when migration 20261206000000 hasn't been applied yet: conditional claim before wallet mutation
   let dbClaimed = false;
   let claimedTxId = transactionId || null;
 

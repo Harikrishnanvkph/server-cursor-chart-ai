@@ -6,8 +6,7 @@ import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { requireAuth, requireAdmin, rateLimitMiddleware, getSecurityStats, blockIP, unblockIP } from './middleware/authMiddleware.js';
-import { canConsumeAiCredit, deductAiCredit, refundAiCredit } from './services/subscriptionService.js';
-import { supabaseAdminClient } from './supabase/client.js';
+import { createProcessChartHandler } from './controllers/processChartController.js';
 
 // Lazy-load heavy routers (AI SDKs, sharp, payment SDKs) on first request to cut serverless cold starts
 function lazyRouter(loader) {
@@ -83,21 +82,32 @@ app.use(express.json({
 })); // Capture verbatim raw body only for payment webhook verification
 
 const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:3002',
-  'http://localhost:3003',
   'https://aichartor.com',
   'https://www.aichartor.com'
 ];
 
-// Allow local LAN testing IP only in non-production environments
+// Allow local development and LAN testing origins only in non-production environments
 if (process.env.NODE_ENV !== 'production') {
-  allowedOrigins.push('http://192.168.1.3:3000');
+  allowedOrigins.push(
+    'http://localhost:3000',
+    'http://localhost:3001',
+    'http://localhost:3002',
+    'http://localhost:3003',
+    'http://192.168.1.3:3000'
+  );
 }
 
 if (process.env.FRONTEND_URL && !allowedOrigins.includes(process.env.FRONTEND_URL)) {
   allowedOrigins.push(process.env.FRONTEND_URL);
+}
+
+if (process.env.ECHARTS_FRONTEND_URL) {
+  try {
+    const echartsFrontendOrigin = new URL(process.env.ECHARTS_FRONTEND_URL).origin;
+    if (!allowedOrigins.includes(echartsFrontendOrigin)) allowedOrigins.push(echartsFrontendOrigin);
+  } catch {
+    console.warn('ECHARTS_FRONTEND_URL is not a valid URL; skipping it in the CORS allowlist.');
+  }
 }
 
 app.use(
@@ -151,7 +161,8 @@ app.use((req, res, next) => {
     '/api/payments/razorpay/webhook',
     '/api/payments/dodo/webhook',
   ]);
-  if (webhookPaths.has(req.path)) {
+  const normalizedPath = req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
+  if (webhookPaths.has(normalizedPath)) {
     return next();
   }
 
@@ -332,199 +343,9 @@ app.post('/admin/security/unblock-ip', requireAuth, requireAdmin, (req, res) => 
 
 
 
-// Enhanced main endpoint that supports both Google and Perplexity
+// Enhanced main endpoint that supports all configured AI providers
 // Protected: requires authentication + AI rate limiting
-app.post('/api/process-chart-enhanced', requireAuth, aiLimiter, async (req, res) => {
-  const {
-    input,
-    service = 'deepseek', // default AI: 'gemini' | 'deepseek' | 'openrouter' | 'google'
-    model,
-    conversationId,
-    currentChartState,
-    messageHistory,
-    templateStructure, // NEW: Template structure metadata for generating template text content
-    formatStructure,
-    mode, // NEW: 'template' | 'chart'
-    webSearch, // NEW
-    searchProvider, // NEW: Override search provider ('brave' | 'tavily')
-    includeImages // NEW: Toggle to force image fetching
-  } = req.body;
-
-  let creditDeducted = false;
-  let deductDetails = null;
-  const userId = req.user?.user_id || req.user?.id;
-  const abortController = new AbortController();
-
-  // Determine required AI credits: 1 for chart mode, 2 for template/format mode
-  const isTemplateMode =
-    mode === 'template' ||
-    Boolean(templateStructure && Object.keys(templateStructure).length > 0) ||
-    Boolean(formatStructure && Object.keys(formatStructure).length > 0);
-  const requiredCredits = isTemplateMode ? 2 : 1;
-
-  // Listen on response close (fires only when socket disconnects before response finishes)
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      console.log('Client aborted connection to /api/process-chart-enhanced. Cancelling generation.');
-      abortController.abort(new DOMException('Client disconnected', 'AbortError'));
-    }
-  });
-
-  try {
-
-    if (!input) {
-      return res.status(400).json({ error: 'Input text is required' });
-    }
-
-    // Security: If conversationId exists in the database, verify it belongs to this user.
-    // Client-generated ephemeral conversation IDs (for unsaved/new chats) won't exist in DB yet, which is expected.
-    if (conversationId && userId) {
-      const { data: conv } = await supabaseAdminClient
-        .from('conversations')
-        .select('id, user_id')
-        .eq('id', conversationId)
-        .maybeSingle();
-
-      if (conv && conv.user_id && String(conv.user_id) !== String(userId)) {
-        return res.status(403).json({ error: 'Unauthorized: conversation does not belong to user' });
-      }
-    }
-
-    // Phase 1: Atomically pre-reserve AI credit before executing expensive LLM inferences
-    // Differential pricing: 1 AI credit for Chart mode, 2 AI credits for Template mode
-    let updatedSubscription = null;
-    if (userId) {
-      const deductResult = await deductAiCredit(userId, requiredCredits);
-      if (!deductResult || deductResult.exhausted || deductResult.success === false) {
-        return res.status(403).json({
-          error: requiredCredits > 1
-            ? `Template mode requires ${requiredCredits} AI credits, but you have ${deductResult?.ai_credits_remaining ?? 0} remaining. Top up your AI credits to continue.`
-            : 'AI credit limit reached. Purchase an AI Credits pack to continue generating charts.',
-          code: 'AI_CREDITS_EXHAUSTED',
-          requiredCredits,
-          subscription: deductResult
-        });
-      }
-      creditDeducted = true;
-      deductDetails = {
-        free: deductResult.deducted_free || 0,
-        purchased: deductResult.deducted_purchased || 0,
-        bucket: deductResult.deducted_bucket || 'free',
-        amount: requiredCredits
-      };
-      updatedSubscription = deductResult;
-    }
-
-    // Pass clean user input and forward includeImages strictly via processor options
-    const finalInput = input;
-    const hasIncludeImagesFlag = typeof includeImages === 'boolean';
-
-    // Service registry — lazy-loads only the requested AI provider SDK/processor on demand
-    const geminiSvc = { load: () => import('./services/geminiService.js').then((m) => ({ generate: m.generateChartDataWithGemini, modify: m.modifyChartDataWithGemini })), apiKey: 'GEMINI_API_KEY' };
-    const SERVICE_REGISTRY = {
-      perplexity: { load: () => import('./services/perplexityService.js').then((m) => ({ generate: m.generateChartDataWithPerplexity, modify: m.modifyChartDataWithPerplexity })), apiKey: 'PERPLEXITY_API_KEY' },
-      gemini: geminiSvc,
-      openrouter: { load: () => import('./services/openrouterService.js').then((m) => ({ generate: m.generateChartDataWithOpenRouter, modify: m.modifyChartDataWithOpenRouter })), apiKey: 'OPENROUTER_API_KEY' },
-      deepseek: { load: () => import('./services/deepseekService.js').then((m) => ({ generate: m.generateChartDataWithDeepSeek, modify: m.modifyChartDataWithDeepSeek })), apiKey: 'DEEPSEEK_API_KEY' },
-      google: geminiSvc,
-    };
-
-    const svcEntry = SERVICE_REGISTRY[service] ?? SERVICE_REGISTRY.gemini;
-
-    const apiKeyValue = process.env[svcEntry.apiKey];
-    const isPlaceholder = !apiKeyValue || apiKeyValue.startsWith('your_') || apiKeyValue === '';
-
-    if (isPlaceholder) {
-      throw new Error(`API key for '${service}' is not configured. Set ${svcEntry.apiKey} in .env`);
-    }
-
-    const svc = await svcEntry.load();
-
-    console.log(`🤖 Processing chart request using: ${service.toUpperCase()} (Model: ${model || 'default'})`);
-
-    const processorOptions = {
-      signal: abortController.signal,
-      ...(hasIncludeImagesFlag ? { includeImages } : {}),
-    };
-
-    const aiResponse = (currentChartState && conversationId)
-      ? await svc.modify(finalInput, currentChartState, messageHistory || [], model, templateStructure, formatStructure, webSearch, searchProvider, processorOptions)
-      : await svc.generate(finalInput, model, templateStructure, formatStructure, webSearch, searchProvider, processorOptions);
-
-    if (abortController.signal.aborted || res.writableEnded) {
-      if (creditDeducted && userId) {
-        creditDeducted = false;
-        try {
-          await refundAiCredit(userId, deductDetails || 'free');
-        } catch (refundErr) {
-          console.error('Failed to refund AI credit after client abort:', refundErr.message);
-        }
-      }
-      return;
-    }
-
-    // Validate that we received chart data
-    if (!aiResponse || (!aiResponse.chartType && !aiResponse.chartData && !aiResponse.data)) {
-      throw new Error('AI service returned an empty or invalid chart response');
-    }
-
-    // Determine if this is a creation or modification
-    const isModification = !!(currentChartState && conversationId);
-
-    // Format response consistently
-    const result = {
-      chartType: aiResponse.chartType,
-      chartData: aiResponse.chartData || aiResponse.data,
-      // For creation: chartConfig is null — frontend builds from getDefaultConfigForType()
-      // For modification: AI returns full chartConfig with styling changes
-      chartConfig: isModification ? (aiResponse.chartConfig || aiResponse.options) : null,
-      user_message: aiResponse.user_message,
-      action: aiResponse.action || (isModification ? 'modify' : 'create'),
-      changes: aiResponse.changes || [],
-      service: service,
-      _metadata: aiResponse._metadata,
-      // Include template content if generated
-      templateContent: aiResponse.templateContent || null,
-      // Include format content if generated
-      formatContent: aiResponse.formatContent || null,
-      // Pass through AI-generated text metadata (creation only — frontend uses these to populate config)
-      title: aiResponse.title || null,
-      subtitle: aiResponse.subtitle || null,
-      xAxisTitle: aiResponse.xAxisTitle || null,
-      yAxisTitle: aiResponse.yAxisTitle || null,
-      searchWarning: aiResponse.searchWarning || null,
-      grounding: aiResponse.grounding || null,
-      subscription: updatedSubscription
-    };
-
-    res.json(result);
-
-  } catch (error) {
-    console.error(`Error processing chart request with ${service || 'google'}:`, error);
-
-    // Rollback reserved credit if generation failed or was aborted
-    if (creditDeducted && userId) {
-      try {
-        await refundAiCredit(userId, deductDetails || 'free');
-      } catch (refundErr) {
-        console.error('Failed to refund AI credit after error:', refundErr.message);
-      }
-    }
-
-    if (abortController.signal.aborted || error?.name === 'AbortError') {
-      if (!res.writableEnded) {
-        return res.status(499).json({ error: 'Client cancelled request' });
-      }
-      return;
-    }
-
-    if (!res.writableEnded) {
-      res.status(500).json({
-        error: error.message || 'Failed to process chart request'
-      });
-    }
-  }
-});
+app.post('/api/process-chart-enhanced', requireAuth, aiLimiter, createProcessChartHandler());
 
 // Health check endpoint
 app.get('/health', (req, res) => {

@@ -46,20 +46,19 @@ The response must be a single JSON object with the following structure:
       { "id": "cp3", "phrase": "Third key contrast or forward-looking callout." }
     ],
     "textBlocks": [
-      { "id": "b1", "category": "Executive Summary", "length": "short", "text": "One punchy sentence summarizing the core insight." },
-      { "id": "b2", "category": "Market Drivers", "length": "medium", "text": "Two to three sentences analyzing underlying growth drivers or catalysts." },
-      { "id": "b3", "category": "Key Comparison", "length": "medium", "text": "Detailed comparison highlighting top performer vs competitors or averages." },
-      { "id": "b4", "category": "Strategic Takeaway", "length": "short", "text": "Practical business or strategic conclusion drawn from the data." },
-      { "id": "b5", "category": "Historical Trend", "length": "medium", "text": "Contextual background on how this data evolved over recent years." },
-      { "id": "b6", "category": "Bullet Points", "length": "list", "text": "Key takeaways summary", "bullets": [
+      { "id": "b1", "category": "Deep Dive Analysis", "length": "extra-long", "text": "Comprehensive flagship editorial piece covering context, background, key entities, and future outlook (450-500 words)." },
+      { "id": "b2", "category": "Comprehensive Overview", "length": "long", "text": "Thorough overview covering major trends, comparative standings, and primary market catalysts (280-300 words)." },
+      { "id": "b3", "category": "Detailed Breakdown", "length": "medium-long", "text": "Focused analysis on a specific sub-topic, entity strategy, or segment distribution (180-200 words)." },
+      { "id": "b4", "category": "Key Comparison", "length": "medium", "text": "Direct comparative analysis between 2-3 entities with specific numbers (90-100 words)." },
+      { "id": "b5", "category": "Strategic Insight", "length": "medium", "text": "Actionable forward-looking perspective with concrete reasoning (90-100 words)." },
+      { "id": "b6", "category": "Quick Summary", "length": "short", "text": "Concise executive summary paragraph (45-50 words)." },
+      { "id": "b7", "category": "Notable Highlight", "length": "short", "text": "One surprising or noteworthy fact or trend with context (45-50 words)." },
+      { "id": "b8", "category": "Bullet Points", "length": "list", "text": "Key takeaways summary", "bullets": [
         "First key data point with exact number",
         "Second notable comparison or metric",
-        "Third crucial implication"
-      ]},
-      { "id": "b7", "category": "Consumer Behavior", "length": "long", "text": "Analysis of user, customer, or demographic trends observed in the data." },
-      { "id": "b8", "category": "Industry Impact", "length": "medium", "text": "How this data impacts broader ecosystem, pricing, or adoption." },
-      { "id": "b9", "category": "Underlying Factors", "length": "medium", "text": "Technical, economic, or regulatory factors shaping the distribution." },
-      { "id": "b10", "category": "Outlook & Risks", "length": "short", "text": "Future projection, potential bottleneck, or upcoming catalyst." }
+        "Third crucial implication",
+        "Fourth supporting data point"
+      ]}
     ],
     "sources": [
       "Source: Name of verified data source",
@@ -134,10 +133,21 @@ FIELD DESCRIPTIONS:
   * contentBank.titles: 3 alternative title options (punchy, analytical, provocative).
   * contentBank.subtitles: 3 alternative subtitle options (short, standard, detailed).
   * contentBank.catchyPhrases: 3 memorable takeaway quotes or callouts.
-  * contentBank.textBlocks: 10 structured paragraphs covering Executive Summary, Market Drivers, Historical Trend, etc.
+  * contentBank.textBlocks: 8 structured blocks covering Deep Dive Analysis (b1), Comprehensive Overview (b2), Detailed Breakdown (b3), Key Comparison (b4), Strategic Insight (b5), Quick Summary (b6), Notable Highlight (b7), and Bullet Points (b8).
 
-The chartType must be one of the following: "bar", "line", "pie", "doughnut", "scatter", "bubble", "polarArea", "radar", "horizontalBar", "stackedBar", "area", "pie3d", "doughnut3d"
-IMPORTANT: If the user asks for a "3D pie chart", use chartType "pie3d". If the user asks for a "3D doughnut chart", use chartType "doughnut3d". If user asks for a horizontal bar chart, use "horizontalBar". If user asks for a stacked bar chart, use "stackedBar".
+The chartType must be one of the following: "bar", "line", "pie", "doughnut", "scatter", "bubble", "polarArea", "radar", "horizontalBar", "stackedBar", "area", "pie3d", "doughnut3d", "bar3d", "horizontalBar3d", "gauge", "funnel", "waterfall"
+IMPORTANT:
+- If the user asks for a "3D pie chart", use chartType "pie3d".
+- If the user asks for a "3D doughnut chart", use chartType "doughnut3d".
+- If the user asks for a "3D bar chart", use chartType "bar3d".
+- If the user asks for a "3D horizontal bar chart", use chartType "horizontalBar3d".
+- If user asks for a horizontal bar chart, use "horizontalBar".
+- If user asks for a stacked bar chart, use "stackedBar".
+- If the user asks for a "gauge chart" or speedometer/progress meter, use chartType "gauge".
+- If the user asks for a "funnel chart" (stages, conversion, drop-offs), use chartType "funnel".
+- If the user asks for a "waterfall chart" (variance, bridge, financial increments/decrements), use chartType "waterfall".
+- For "scatter" charts: datasets[].data MUST be an array of coordinate objects: [{ "x": number, "y": number }, ...].
+- For "bubble" charts: datasets[].data MUST be an array of coordinate objects: [{ "x": number, "y": number, "r": radiusNumber }, ...].
 
 GROUPED / MULTI-DATASET CHARTS:
 When the user asks for a "grouped chart", "grouped bar chart", "clustered chart", "multi-series chart", or asks to compare multiple metrics across entities (e.g., "networth and revenue", "revenue and profit", "sales and volume", "2023 vs 2024"):
@@ -159,8 +169,8 @@ DATA PRECISION & FACTUAL INTEGRITY RULES:
 - If real figures for a specific data point are unavailable, state clearly in "user_message" which figures could not be found, rather than inventing fake data.
 
 AXIS TITLES:
-- For bar, line, area, scatter, bubble, horizontalBar, stackedBar charts: Always provide meaningful xAxisTitle and yAxisTitle
-- For pie, doughnut, polarArea, radar charts: xAxisTitle and yAxisTitle can be empty strings ""
+- For bar, line, area, scatter, bubble, horizontalBar, stackedBar, bar3d, horizontalBar3d, waterfall, funnel charts: Always provide meaningful xAxisTitle and yAxisTitle
+- For pie, doughnut, polarArea, radar, pie3d, doughnut3d, gauge charts: xAxisTitle and yAxisTitle can be empty strings ""
 
 DO NOT include an "options" or "chartConfig" object. The frontend handles all chart configuration (scales, legend, tooltip, grid, etc.) automatically. Only provide the fields shown in the structure above.
 

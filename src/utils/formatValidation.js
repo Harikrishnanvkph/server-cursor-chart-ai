@@ -10,33 +10,46 @@ export function sanitizeSvgContent(svgText) {
   if (typeof svgText !== 'string') return '';
 
   const dangerousTagPatterns = [
-    /<script[\s\S]*?>[\s\S]*?<\/script\s*>/gi,
-    /<script\b[^>]*\/?\s*>/gi,
-    /<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject\s*>/gi,
-    /<foreignObject\b[^>]*\/?\s*>/gi,
-    /<(iframe|object|embed|animate|animateTransform|animateMotion|set)\b[\s\S]*?>[\s\S]*?<\/\1\s*>/gi,
-    /<(iframe|object|embed|animate|animateTransform|animateMotion|set)\b[^>]*\/?\s*>/gi,
+    /<\s*script[\s\S]*?>[\s\S]*?<\s*\/\s*script\s*>/gi,
+    /<\s*script\b[^>]*\/?\s*>/gi,
+    /<\s*foreignObject[\s\S]*?>[\s\S]*?<\s*\/\s*foreignObject\s*>/gi,
+    /<\s*foreignObject\b[^>]*\/?\s*>/gi,
+    /<\s*(iframe|object|embed|animate|animateTransform|animateMotion|set|audio|video|handler|meta|base)\b[\s\S]*?>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+    /<\s*(iframe|object|embed|animate|animateTransform|animateMotion|set|audio|video|handler|meta|base)\b[^>]*\/?\s*>/gi,
   ];
 
   let prev;
-  let current = svgText;
+  // Strip null bytes up front so split tag/scheme obfuscation cannot bypass regex checks
+  let current = svgText.replace(/\0/g, '');
   // Loop until stable to prevent nested bypasses like <scr<script>ipt>
   do {
     prev = current;
     for (const pattern of dangerousTagPatterns) {
       current = current.replace(pattern, '');
     }
-    // Strip inline event handlers (e.g., onload=..., onmouseover=...)
-    current = current.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    // Strip inline event handlers (e.g., onload=..., onmouseover=..., <svg/onload=...>)
+    current = current.replace(/(^|[\s/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, (_, sep) => (sep === '/' ? ' ' : sep));
+    // Strip CSS @import, expression(), behavior:, and javascript: inside <style> blocks
+    current = current.replace(
+      /(<\s*style\b[^>]*>)([\s\S]*?)(<\s*\/\s*style\s*>)/gi,
+      (_, openTag, cssBody, closeTag) => {
+        const cleanedCss = cssBody
+          .replace(/@import[^;]*(?:;|$)/gi, '')
+          .replace(/expression\s*\([^)]*\)/gi, '')
+          .replace(/behavior\s*:[^;]*(?:;|$)/gi, '')
+          .replace(/url\s*\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^)]*\)/gi, 'none');
+        return `${openTag}${cleanedCss}${closeTag}`;
+      }
+    );
     // Neutralize external <use href="https://..."> or <use xlink:href="...">
     current = current.replace(
-      /(<use\b[^>]*?)\b(?:xlink:)?href\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*')/gi,
+      /(<\s*use\b[^>]*?)\b(?:xlink:)?href\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*')/gi,
       '$1'
     );
-    // Decode basic numeric/named entities inside href/xlink:href attributes and strip javascript/vbscript/data:text/html
+    // Decode basic numeric/named entities inside href/xlink:href/src/formaction attributes and strip executable URIs
     current = current.replace(
-      /\b(?:xlink:)?href\s*=\s*("([^"]*)"|'([^']*)')/gi,
-      (fullMatch, quoted, dq, sq) => {
+      /(\s*)\b(?:(?:xlink:)?href|src|formaction)\s*=\s*("([^"]*)"|'([^']*)')/gi,
+      (fullMatch, leadingWs, quoted, dq, sq) => {
         const rawVal = dq !== undefined ? dq : (sq !== undefined ? sq : '');
         const decoded = rawVal
           .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
@@ -49,8 +62,8 @@ export function sanitizeSvgContent(svgText) {
           })
           .replace(/&colon;/gi, ':')
           .replace(/[\x00-\x20]/g, '');
-        if (/^(?:javascript|vbscript|data\s*:\s*text\/html)/i.test(decoded)) {
-          return 'href=""';
+        if (/^(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))/i.test(decoded)) {
+          return leadingWs ? ' ' : '';
         }
         return fullMatch;
       }

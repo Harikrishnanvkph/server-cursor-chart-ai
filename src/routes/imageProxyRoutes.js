@@ -5,6 +5,7 @@ import http from 'http';
 import https from 'https';
 import net from 'net';
 import rateLimit from 'express-rate-limit';
+import { sanitizeSvgContent } from '../utils/formatValidation.js';
 
 // Lazy-load native sharp only when an image needs resizing/transcoding (cuts serverless cold starts)
 let _sharpInstance = null;
@@ -16,6 +17,40 @@ async function getSharp() {
 }
 
 const router = express.Router();
+
+const PROXY_ALLOWED_ORIGINS = new Set([
+    'https://aichartor.com',
+    'https://www.aichartor.com',
+]);
+
+if (process.env.NODE_ENV !== 'production') {
+    PROXY_ALLOWED_ORIGINS.add('http://localhost:3000');
+    PROXY_ALLOWED_ORIGINS.add('http://localhost:3001');
+    PROXY_ALLOWED_ORIGINS.add('http://localhost:3002');
+    PROXY_ALLOWED_ORIGINS.add('http://localhost:3003');
+    PROXY_ALLOWED_ORIGINS.add('http://192.168.1.3:3000');
+}
+
+if (process.env.FRONTEND_URL) {
+    PROXY_ALLOWED_ORIGINS.add(process.env.FRONTEND_URL);
+}
+
+if (process.env.ECHARTS_FRONTEND_URL) {
+    try {
+        PROXY_ALLOWED_ORIGINS.add(new URL(process.env.ECHARTS_FRONTEND_URL).origin);
+    } catch {}
+}
+
+function applyProxyCorsHeaders(req, res) {
+    const origin = req.headers['origin'];
+    if (origin && PROXY_ALLOWED_ORIGINS.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Vary', 'Origin, Accept-Encoding');
+}
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15MB ceiling
 const MAX_SHARP_PIXELS = 40_000_000; // 40MP decompression-bomb ceiling
@@ -163,7 +198,7 @@ export function isPrivateIP(ip) {
  * Resolve a hostname to all of its IPs, verify NONE are private,
  * and return the pinned public { address, family } to eliminate DNS rebinding TOCTOU.
  */
-async function validateNotPrivate(hostname) {
+export async function validateNotPrivate(hostname) {
   const cleanHost = hostname.replace(/^\[|\]$/g, '');
   const lower = cleanHost.toLowerCase();
   if (lower === 'localhost' || lower === '0.0.0.0' || lower === '::1') {
@@ -194,7 +229,7 @@ async function validateNotPrivate(hostname) {
   }
 }
 
-function createPinnedAgent(protocol, pinned) {
+export function createPinnedAgent(protocol, pinned) {
   const AgentCtor = protocol === 'https:' ? https.Agent : http.Agent;
   return new AgentCtor({
     keepAlive: false,
@@ -296,19 +331,12 @@ async function readStreamWithLimit(bodyStream, maxBytes) {
 // =============================================
 
 router.options('/image', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    applyProxyCorsHeaders(req, res);
     return res.sendStatus(204);
 });
 
 router.get('/image', imageProxyLimiter, async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Vary', 'Origin, Accept-Encoding');
+    applyProxyCorsHeaders(req, res);
     const { url: imageUrl, width, quality, format } = req.query;
 
     if (!imageUrl || typeof imageUrl !== 'string') {
@@ -402,15 +430,21 @@ router.get('/image', imageProxyLimiter, async (req, res) => {
             fallbackWikiUrl = `https://${altWikiHost}/wiki/Special:FilePath/${encodedFile}?width=${targetWidth}`;
         }
 
-        const headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-            'Referer': isWiki ? 'https://en.wikipedia.org/' : `${parsedUrl.protocol}//${parsedUrl.hostname}/`
-        };
+        const headers = isWiki
+            ? {
+                'User-Agent': 'AIChartor/1.0 (https://aichartor.com; support@aichartor.com)',
+                'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            }
+            : {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Sec-Fetch-Dest': 'document',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none',
+                'Referer': `${parsedUrl.protocol}//${parsedUrl.hostname}/`,
+            };
 
         let response = await safeFetch(finalFetchUrl, {
             method: 'GET',
@@ -488,6 +522,13 @@ router.get('/image', imageProxyLimiter, async (req, res) => {
                 }
                 console.warn('[ImageProxy] Sharp processing failed, falling back to raw image:', sharpError);
             }
+        }
+
+        if (isSvg) {
+            const sanitizedSvg = sanitizeSvgContent(buffer.toString('utf8'));
+            res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            return res.send(Buffer.from(sanitizedSvg, 'utf8'));
         }
 
         res.setHeader('Content-Type', rawContentType || contentType);

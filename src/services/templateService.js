@@ -1,4 +1,5 @@
 import { supabaseAdminClient } from '../supabase/client.js';
+import { isValidUuid } from '../utils/validators.js';
 
 class TemplateService {
   
@@ -36,12 +37,18 @@ class TemplateService {
    */
   async getTemplateById(templateId, userId) {
     try {
+      if (!isValidUuid(templateId)) {
+        throw new Error('Template not found');
+      }
+      const visibilityFilter = isValidUuid(userId)
+        ? `user_id.eq.${userId.trim()},is_public.eq.true,is_official.eq.true`
+        : 'is_public.eq.true,is_official.eq.true';
       const { data, error } = await supabaseAdminClient
         .from('user_templates')
         .select('*')
-        .eq('id', templateId)
-        .or(`user_id.eq.${userId},is_public.eq.true`)
-        .single();
+        .eq('id', templateId.trim())
+        .or(visibilityFilter)
+        .maybeSingle();
       
       if (error) throw error;
       if (!data) {
@@ -68,29 +75,19 @@ class TemplateService {
       if (!supabaseAdminClient) {
         throw new Error('Supabase admin client not initialized');
       }
-      
-      const { data, error } = await supabaseAdminClient
-        .rpc('upsert_user_template', {
-          user_uuid: userId,
-          template_name: name,
-          template_description: description || null,
-          template_structure_json: templateStructure,
-          template_id: null // Create new
-        });
-      
-      if (error) throw error;
-      if (!data) {
-        throw new Error('RPC function returned no data');
-      }
-      
-      // Fetch the created template to return full object
-      const { data: template, error: fetchError } = await supabaseAdminClient
+
+      const { data: template, error } = await supabaseAdminClient
         .from('user_templates')
+        .insert({
+          user_id: userId,
+          name,
+          description: description || null,
+          template_structure: templateStructure,
+        })
         .select('*')
-        .eq('id', data)
         .single();
-      
-      if (fetchError) throw fetchError;
+
+      if (error) throw error;
       return template;
     } catch (error) {
       console.error('Error creating template:', error);
@@ -113,40 +110,26 @@ class TemplateService {
         throw new Error('At least one field must be provided for update');
       }
 
-      const { data: existing, error: existingErr } = await supabaseAdminClient
+      const patch = {
+        updated_at: new Date().toISOString(),
+        ...(name !== undefined ? { name } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(templateStructure !== undefined ? { template_structure: templateStructure } : {}),
+      };
+
+      const { data: template, error } = await supabaseAdminClient
         .from('user_templates')
-        .select('*')
+        .update(patch)
         .eq('id', templateId)
         .eq('user_id', userId)
+        .select('*')
         .maybeSingle();
 
-      if (existingErr) throw existingErr;
-      if (!existing) {
-        throw new Error('Template not found or access denied');
-      }
-      
-      const { data, error } = await supabaseAdminClient
-        .rpc('upsert_user_template', {
-          user_uuid: userId,
-          template_name: name !== undefined ? name : existing.name,
-          template_description: description !== undefined ? description : existing.description,
-          template_structure_json: templateStructure !== undefined ? templateStructure : existing.template_structure,
-          template_id: templateId // Update existing
-        });
-      
       if (error) throw error;
-      if (!data) {
+      if (!template) {
         throw new Error('Template not found or access denied');
       }
-      
-      // Fetch the updated template
-      const { data: template, error: fetchError } = await supabaseAdminClient
-        .from('user_templates')
-        .select('*')
-        .eq('id', templateId)
-        .single();
-      
-      if (fetchError) throw fetchError;
+
       return template;
     } catch (error) {
       console.error('Error updating template:', error);
@@ -167,9 +150,9 @@ class TemplateService {
         .from('user_templates')
         .select('id, user_id, name')
         .eq('id', templateId)
-        .single();
-      
-      if (fetchError && fetchError.code !== 'PGRST116') { // PGRST116 = not found
+        .maybeSingle();
+
+      if (fetchError) {
         throw fetchError;
       }
       
@@ -217,7 +200,7 @@ class TemplateService {
         .eq('id', templateId)
         .eq('user_id', userId)
         .select()
-        .single();
+        .maybeSingle();
       
       if (error) throw error;
       if (!data) {
@@ -227,32 +210,6 @@ class TemplateService {
       return data;
     } catch (error) {
       console.error('Error updating template visibility:', error);
-      throw error;
-    }
-  }
-  /**
-   * Set template official status (global templates)
-   * @param {string} templateId - Template ID
-   * @param {boolean} isOfficial - Whether template should be official
-   * @returns {Promise<Object>} Updated template
-   */
-  async setTemplateOfficial(templateId, isOfficial) {
-    try {
-      const { data, error } = await supabaseAdminClient
-        .from('user_templates')
-        .update({ is_official: isOfficial })
-        .eq('id', templateId)
-        .select()
-        .single();
-      
-      if (error) throw error;
-      if (!data) {
-        throw new Error('Template not found or update failed');
-      }
-      
-      return data;
-    } catch (error) {
-      console.error('Error updating template official status:', error);
       throw error;
     }
   }

@@ -1,4 +1,5 @@
 import { supabaseAdminClient } from '../supabase/client.js';
+import { isValidUuid } from '../utils/validators.js';
 
 class ChartStylePresetService {
 
@@ -22,11 +23,11 @@ class ChartStylePresetService {
 
       if (isAdmin) {
         // Admins can see all presets in the database
-      } else if (userId) {
+      } else if (isValidUuid(userId)) {
         // Return official + public + user's own presets
-        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId}`);
+        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId.trim()}`);
       } else {
-        // Unauthenticated: only official presets
+        // Unauthenticated or invalid UUID: only official presets
         query = query.eq('is_official', true);
       }
 
@@ -98,13 +99,13 @@ class ChartStylePresetService {
 
       if (isAdmin) {
         // Admins can view any preset by ID
-      } else if (userId) {
-        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId}`);
+      } else if (isValidUuid(userId)) {
+        query = query.or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId.trim()}`);
       } else {
         query = query.eq('is_official', true);
       }
 
-      const { data, error } = await query.single();
+      const { data, error } = await query.maybeSingle();
 
       if (error) throw error;
       if (!data) throw new Error('Chart style preset not found');
@@ -212,7 +213,7 @@ class ChartStylePresetService {
         query = query.eq('user_id', userId);
       }
 
-      const { data, error } = await query.select('*').single();
+      const { data, error } = await query.select('*').maybeSingle();
 
       if (error) throw error;
       if (!data) throw new Error('Preset not found or access denied');
@@ -242,10 +243,12 @@ class ChartStylePresetService {
         query = query.eq('user_id', userId);
       }
 
-      const { error, count } = await query;
+      const { data, error } = await query.select('id');
 
       if (error) throw error;
-      // count may be 0 if preset not found or user doesn't own it
+      if (!data || data.length === 0) {
+        throw new Error('Preset not found or access denied');
+      }
     } catch (error) {
       console.error('Error deleting chart style preset:', error);
       throw error;
@@ -268,7 +271,7 @@ class ChartStylePresetService {
         })
         .eq('id', presetId)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) throw error;
       if (!data) throw new Error('Preset not found');

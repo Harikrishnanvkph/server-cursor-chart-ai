@@ -55,12 +55,24 @@ router.get('/formats', requireAuth, async (req, res) => {
   }
 });
 
+// Admin-only list of all private, public, and official blueprints.
+router.get('/formats/admin', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const formats = await formatService.getAllFormatsForAdmin();
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json(formats);
+  } catch (error) {
+    console.error('Error fetching all formats for admin:', error);
+    res.status(500).json({ error: 'Failed to fetch all formats' });
+  }
+});
+
 // Get specific format by ID
 router.get('/formats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    const format = await formatService.getFormatById(id, userId);
+    const format = await formatService.getFormatById(id, userId, req.user?.is_admin === true);
     res.json(format);
   } catch (error) {
     console.error('Error fetching format:', error);

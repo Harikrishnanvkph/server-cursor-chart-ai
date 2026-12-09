@@ -1,5 +1,5 @@
 import { OpenAI } from 'openai';
-import { combineAbortSignals } from '../utils/abortUtils.js';
+import { combineAbortSignals, classifyAdapterError } from '../utils/abortUtils.js';
 
 /**
  * OpenRouter AI Adapter
@@ -8,6 +8,7 @@ import { combineAbortSignals } from '../utils/abortUtils.js';
 export class OpenRouterAdapter {
   constructor() {
     this.serviceName = 'openrouter';
+    this.hasNativeSearch = false;
     this._client = null; // lazy-initialized on first use
   }
 
@@ -49,29 +50,29 @@ export class OpenRouterAdapter {
       const response = await this.client.chat.completions.create({
         model: model || 'openai/gpt-4o-mini',
         messages: messages,
-        max_tokens: maxTokens || 8192,
-        temperature: temperature || 0.3,
-        top_p: topP || 0.9
+        max_tokens: maxTokens ?? 8192,
+        temperature: temperature ?? 0.3,
+        top_p: topP ?? 0.9
       }, {
         signal: combinedSignal
       });
+
+      const content = response.choices?.[0]?.message?.content;
+      if (!content?.trim()) {
+        throw new Error('Empty response from OpenRouter AI service');
+      }
 
       const u = response.usage;
       const usage = u ? { sent: u.prompt_tokens || 0, received: u.completion_tokens || 0, total: u.total_tokens || 0 } : null;
 
       return {
-        content: response.choices[0].message.content,
+        content,
         tokensUsed: usage?.total || null,
         usage,
         rawResponse: response
       };
     } catch (error) {
-      if (signal?.aborted) {
-        const abortErr = new Error('Request cancelled');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      throw error;
+      throw classifyAdapterError('OpenRouter', error, signal);
     } finally {
       cleanup();
     }
@@ -221,13 +222,15 @@ export class OpenRouterAdapter {
    * @returns {Promise<Object|null>} - Account information
    */
   async getAccountInfo() {
+    if (!process.env.OPENROUTER_API_KEY) return null;
     try {
       const response = await fetch('https://openrouter.ai/api/v1/auth/key', {
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
           'Content-Type': 'application/json'
-        }
+        },
+        signal: AbortSignal.timeout(10000),
       });
 
       if (response.ok) {

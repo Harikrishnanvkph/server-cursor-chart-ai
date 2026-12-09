@@ -1,5 +1,5 @@
 import { OpenAI } from 'openai';
-import { combineAbortSignals } from '../utils/abortUtils.js';
+import { combineAbortSignals, classifyAdapterError } from '../utils/abortUtils.js';
 
 /**
  * Perplexity AI Adapter
@@ -66,14 +66,14 @@ export class PerplexityAdapter {
         model: model || 'sonar-pro',
         messages: messages,
         max_tokens: optimalMaxTokens,
-        temperature: temperature || 0.3,
-        top_p: topP || 0.9,
+        temperature: temperature ?? 0.3,
+        top_p: topP ?? 0.9,
         stream: false  // Ensure we get complete responses
       }, {
         signal: combinedSignal
       });
 
-      const content = response.choices[0]?.message?.content;
+      const content = response.choices?.[0]?.message?.content;
 
       // Handle empty or null responses from Perplexity
       if (!content || content.trim() === '') {
@@ -81,14 +81,10 @@ export class PerplexityAdapter {
         throw new Error('Empty response from Perplexity AI service');
       }
 
-      // Check if response appears to be truncated (common with incomplete JSON)
+      // Log truncation warning without throwing early so ChartProcessor.attemptJSONRepair can recover partial JSON
       const trimmedContent = content.trim();
       if (trimmedContent.includes('{') && !trimmedContent.endsWith('}') && !trimmedContent.endsWith('```')) {
-        console.warn('Perplexity response appears to be truncated');
-        // Check if it was truncated due to length limits
-        if (response.choices[0]?.finish_reason === 'length') {
-          throw new Error('Response was truncated due to length limits. Try a simpler request or increase max_tokens.');
-        }
+        console.warn('Perplexity response appears truncated (finish_reason:', response.choices?.[0]?.finish_reason, ')');
       }
 
       // Check if response contains non-JSON content
@@ -108,26 +104,7 @@ export class PerplexityAdapter {
       };
 
     } catch (error) {
-      if (signal?.aborted) {
-        const abortErr = new Error('Request cancelled');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      // Handle API errors
-      if (error.status === 401) {
-        throw new Error('Invalid Perplexity API key');
-      } else if (error.status === 429) {
-        throw new Error('Perplexity API rate limit exceeded. Please try again in a moment.');
-      } else if (error.status >= 500) {
-        throw new Error('Perplexity API server error. Please try again later.');
-      } else if (error.message?.includes('timeout')) {
-        throw new Error('Request to Perplexity API timed out. Please try again.');
-      } else if (error.message && !error.message.includes('fetch')) {
-        // Re-throw our custom errors
-        throw error;
-      } else {
-        throw new Error(`Perplexity API error: ${error.message}`);
-      }
+      throw classifyAdapterError('Perplexity', error, signal);
     } finally {
       cleanup();
     }

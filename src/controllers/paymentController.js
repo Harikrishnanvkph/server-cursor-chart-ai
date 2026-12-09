@@ -326,6 +326,24 @@ export async function handleRazorpayWebhook(req, res) {
         paymentEntity?.notes?.packId,
         paymentEntity?.notes?.planTier || 'pro'
       );
+      const pack = CREDIT_PACKS[resolvedPackId];
+      const expectedPaise = Math.round((pack?.priceInr || 99) * 100);
+      const paidCurrency = String(paymentEntity?.currency || '').toUpperCase();
+      const paidAmount = Number(paymentEntity?.amount);
+      const paymentStatus = String(paymentEntity?.status || '').toLowerCase();
+
+      if (event === 'payment.captured' && paymentStatus && paymentStatus !== 'captured') {
+        console.warn('[RazorpayWebhook] Non-captured status on payment.captured:', { orderId, paymentStatus });
+        return res.status(400).send('Payment not captured');
+      }
+      if (paidCurrency && paidCurrency !== 'INR') {
+        console.warn('[RazorpayWebhook] Currency mismatch:', { orderId, paidCurrency });
+        return res.status(400).send('Payment currency mismatch');
+      }
+      if (!Number.isFinite(paidAmount) || paidAmount < expectedPaise) {
+        console.warn('[RazorpayWebhook] Amount mismatch:', { orderId, paidAmount, expectedPaise });
+        return res.status(400).send('Payment amount mismatch');
+      }
 
       if (userId) {
         const txRows = await updatePaymentTransaction(
@@ -492,6 +510,23 @@ export async function handleDodoWebhook(req, res) {
         data?.metadata?.pack_id,
         data?.metadata?.plan_tier || 'pro'
       );
+      const pack = CREDIT_PACKS[resolvedPackId];
+      const expectedCents = Math.round((pack?.priceUsd || 2) * 100);
+      if (event === 'payment.succeeded') {
+        const rawPaidMinor = data?.total_amount;
+        const paidCurrency = String(data?.currency || '').toUpperCase();
+
+        if (paidCurrency === 'USD' && rawPaidMinor !== null && rawPaidMinor !== undefined) {
+          const paidCents = Number(rawPaidMinor);
+          const discountMinor = Math.max(0, Number(data?.discount_amount || 0) || 0);
+          const effectivePaid = paidCents + discountMinor;
+          if (!Number.isFinite(paidCents) || effectivePaid < expectedCents) {
+            console.warn('[DodoWebhook] Amount mismatch:', { paymentId: data?.payment_id || data?.id, paidCents, expectedCents });
+            return res.status(400).send('Payment amount mismatch');
+          }
+        }
+      }
+
       const checkoutSessionId = data?.checkout_session_id;
       const paymentId = data?.payment_id || data?.id;
       const orderId = checkoutSessionId || paymentId;

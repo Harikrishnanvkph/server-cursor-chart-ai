@@ -1,5 +1,6 @@
 import { supabaseAdminClient } from '../supabase/client.js';
 import { randomUUID } from 'node:crypto';
+import { isValidUuid } from '../utils/validators.js';
 
 class ChartDataService {
 
@@ -35,6 +36,59 @@ class ChartDataService {
       console.error('Error creating conversation:', error);
       throw error;
     }
+  }
+
+  /**
+   * Atomically enforce saved-chart cloud quota and create a conversation via SQL RPC
+   * (`create_conversation_if_within_quota`) when available.
+   */
+  async createConversationAtomic(userId, title, description = null) {
+    const { data: rpcRows, error: rpcErr } = await supabaseAdminClient.rpc(
+      'create_conversation_if_within_quota',
+      {
+        p_user_id: userId,
+        p_title: title,
+        p_description: description,
+      }
+    );
+
+    if (!rpcErr && Array.isArray(rpcRows) && rpcRows[0]) {
+      const row = rpcRows[0];
+      if (!row.allowed) {
+        return {
+          usedRpc: true,
+          allowed: false,
+          saved_charts_count: Number(row.saved_charts_count) || 0,
+          cloud_charts_limit: Number(row.cloud_charts_limit) || 5,
+        };
+      }
+      return {
+        usedRpc: true,
+        allowed: true,
+        conversation: {
+          id: row.conversation_id,
+          user_id: row.conversation_user_id,
+          title: row.conversation_title,
+          description: row.conversation_description,
+          is_active: row.conversation_is_active,
+          created_at: row.conversation_created_at,
+          updated_at: row.conversation_updated_at,
+        },
+      };
+    }
+
+    const isMissingRpc =
+      rpcErr &&
+      (rpcErr.code === '42883' ||
+        rpcErr.code === 'PGRST202' ||
+        rpcErr.code === '42703' ||
+        /could not find the function|does not exist/i.test(String(rpcErr.message || '')));
+
+    if (isMissingRpc) {
+      return { usedRpc: false };
+    }
+
+    throw rpcErr || new Error('Failed to create conversation');
   }
 
   async getUserConversations(userId, limit = 50) {
@@ -126,7 +180,7 @@ class ChartDataService {
         .eq('chart_snapshots.is_current', true)
         .eq('id', conversationId)
         .eq('user_id', userId)
-        .single();
+        .maybeSingle();
 
       if (error) throw error;
       return data;
@@ -327,7 +381,7 @@ class ChartDataService {
         .select('*')
         .eq('conversation_id', conversationId)
         .eq('is_current', true)
-        .single();
+        .maybeSingle();
 
       if (error && error.code !== 'PGRST116') throw error;
       return data;
@@ -378,11 +432,14 @@ class ChartDataService {
 
       const formatSkeletonMap = new Map();
       if (formatIdsToFetch.size > 0) {
+        const visibilityFilter = isValidUuid(userId)
+          ? `is_official.eq.true,is_public.eq.true,user_id.eq.${userId.trim()}`
+          : 'is_official.eq.true,is_public.eq.true';
         const { data: formats, error: fmtError } = await supabaseAdminClient
           .from('format_blueprints')
           .select('id, skeleton')
           .in('id', Array.from(formatIdsToFetch))
-          .or(`is_official.eq.true,is_public.eq.true,user_id.eq.${userId}`);
+          .or(visibilityFilter);
 
         if (!fmtError && formats) {
           formats.forEach((fmt) => {
@@ -443,7 +500,7 @@ class ChartDataService {
         `)
         .eq('id', snapshotId)
         .eq('conversations.user_id', userId)
-        .single();
+        .maybeSingle();
 
       if (snapshotError) throw snapshotError;
       if (!snapshot) throw new Error('Snapshot not found or unauthorized');
@@ -517,7 +574,16 @@ class ChartDataService {
         return { share_id: targetSnapshot.share_id };
       }
 
-      return await this.generateShareLink(targetSnapshot.id, userId);
+      const newShareId = randomUUID();
+      const { data: updatedSnapshot, error: updateError } = await supabaseAdminClient
+        .from('chart_snapshots')
+        .update({ share_id: newShareId })
+        .eq('id', targetSnapshot.id)
+        .select('share_id')
+        .single();
+
+      if (updateError) throw updateError;
+      return { share_id: updatedSnapshot.share_id };
     } catch (error) {
       console.error('Error generating share link for conversation:', error);
       throw error;
@@ -536,7 +602,7 @@ class ChartDataService {
         .from('chart_snapshots')
         .select('chart_data, chart_config, chart_type, created_at, template_structure, template_content, conversations(user_id)')
         .eq('share_id', String(shareId).trim())
-        .single();
+        .maybeSingle();
 
       if (error && error.code !== 'PGRST116') throw error;
       if (!data) throw new Error('Shared chart not found');
@@ -551,8 +617,8 @@ class ChartDataService {
         if (formatData.formatSnapshot?.skeleton?.zones) {
           data.template_structure = formatData.formatSnapshot.skeleton;
         } else {
-          const visibilityFilter = ownerId
-            ? `is_official.eq.true,is_public.eq.true,user_id.eq.${ownerId}`
+          const visibilityFilter = isValidUuid(ownerId)
+            ? `is_official.eq.true,is_public.eq.true,user_id.eq.${ownerId.trim()}`
             : 'is_official.eq.true,is_public.eq.true';
           const { data: fmt, error: fmtError } = await supabaseAdminClient
             .from('format_blueprints')
@@ -589,7 +655,7 @@ class ChartDataService {
         p_content: content,
         p_chart_snapshot_id: chartSnapshotId,
         p_action: action,
-        p_changes: changes ? JSON.stringify(changes) : null
+        p_changes: changes ?? null
       });
 
       if (error) {
@@ -607,12 +673,15 @@ class ChartDataService {
 
   // Fallback for when the Supabase RPC hasn't been created yet
   async _addMessageFallback(conversationId, role, content, chartSnapshotId = null, action = null, changes = null) {
-    const { count } = await supabaseAdminClient
+    const { data: lastMsg } = await supabaseAdminClient
       .from('chat_messages')
-      .select('*', { count: 'exact', head: true })
-      .eq('conversation_id', conversationId);
+      .select('message_order')
+      .eq('conversation_id', conversationId)
+      .order('message_order', { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
-    const messageOrder = (count || 0) + 1;
+    const messageOrder = ((lastMsg?.message_order) || 0) + 1;
 
     const { data, error } = await supabaseAdminClient
       .from('chat_messages')
@@ -695,20 +764,20 @@ class ChartDataService {
 
   async getConversationMessages(conversationId, limit = 100) {
     try {
-      // Fetch messages without join - chart snapshot data is fetched separately
-      // The join fails because Supabase schema cache doesn't recognize the relationship
+      // Fetch the newest `limit` messages (handles history truncation without slicing off recent turns)
       const { data, error } = await supabaseAdminClient
         .from('chat_messages')
         .select('*')
         .eq('conversation_id', conversationId)
-        .order('created_at', { ascending: true })
+        .order('message_order', { ascending: false })
+        .order('created_at', { ascending: false })
         .limit(limit);
 
       if (error) {
         throw error;
       }
 
-      return data || [];
+      return (data || []).reverse();
     } catch (error) {
       console.error('Error fetching messages:', error.message);
       throw error;
@@ -725,7 +794,7 @@ class ChartDataService {
         .from('user_preferences')
         .select('*')
         .eq('user_id', userId)
-        .single();
+        .maybeSingle();
 
       if (error && error.code !== 'PGRST116') throw error;
       return data || { chart_defaults: {}, ui_preferences: {} };
@@ -744,7 +813,7 @@ class ChartDataService {
           chart_defaults: preferences.chartDefaults || {},
           ui_preferences: preferences.uiPreferences || {},
           updated_at: new Date().toISOString()
-        })
+        }, { onConflict: 'user_id' })
         .select('*')
         .single();
 

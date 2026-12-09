@@ -1,5 +1,5 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { combineAbortSignals, raceWithAbort } from '../utils/abortUtils.js';
+import { combineAbortSignals, classifyAdapterError } from '../utils/abortUtils.js';
 
 const MODEL_MAP = {
     // Perplexity names → Gemini equivalents
@@ -41,113 +41,73 @@ export class GeminiAdapter {
 
     async generateContent({ systemPrompt, userPrompt, model, webSearch, maxTokens, signal }) {
         const modelName = MODEL_MAP[model] ?? model ?? DEFAULT_MODEL;
+        const apiKey = process.env.GEMINI_API_KEY;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
 
-        if (webSearch) {
-            // Directly call the REST API to ensure google_search tool works since local SDK version is outdated
-            const apiKey = process.env.GEMINI_API_KEY;
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
-            
-            const promptWithJsonDirective = `${userPrompt}\n\nCRITICAL: Your response must be ONLY a valid JSON object wrapped in \`\`\`json ... \`\`\` markdown code block. Do NOT include any commentary outside the code block.`;
-            
-            const payload = {
-                contents: [{
-                    parts: [{ text: promptWithJsonDirective }]
-                }],
-                tools: [{ google_search: {} }],
-                generationConfig: {
-                    maxOutputTokens: maxTokens || 8192,
-                    temperature: 0.2
-                }
-                // Note: responseMimeType: 'application/json' is intentionally omitted because Gemini API rejects search grounding tool when responseMimeType is set.
-            };
-
-            if (systemPrompt) {
-                payload.systemInstruction = {
-                    parts: [{ text: systemPrompt }]
-                };
-            }
-
-            const { signal: combinedSignal, cleanup } = combineAbortSignals(signal, 120000);
-            try {
-                const response = await fetch(url, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-goog-api-key': apiKey
-                    },
-                    body: JSON.stringify(payload),
-                    signal: combinedSignal
-                });
-
-                if (!response.ok) {
-                    let errorMessage = `Gemini API returned error ${response.status}`;
-                    try {
-                        const errJson = await response.json();
-                        if (errJson.error && errJson.error.message) {
-                            errorMessage = errJson.error.message;
-                        }
-                    } catch {
-                        try {
-                            const errText = await response.text();
-                            if (errText) errorMessage = errText;
-                        } catch {}
-                    }
-                    throw new Error(errorMessage);
-                }
-
-                const result = await response.json();
-                const candidate = result.candidates?.[0];
-                const content = (candidate?.content?.parts || [])
-                    .map(p => p.text || '')
-                    .filter(Boolean)
-                    .join('\n');
-
-                if (!content?.trim()) {
-                    throw new Error('Empty response from Gemini AI search grounding service');
-                }
-
-                const u = result.usageMetadata;
-                const usage = u ? { sent: u.promptTokenCount || 0, received: u.candidatesTokenCount || 0, total: u.totalTokenCount || 0 } : null;
-
-                return {
-                    content,
-                    tokensUsed: usage?.total || null,
-                    usage,
-                    rawResponse: result,
-                    groundingMetadata: candidate?.groundingMetadata || null
-                };
-            } catch (error) {
-                throw this.handleApiError(error, signal);
-            } finally {
-                cleanup();
-            }
-        }
-
-        // Standard SDK call for non-search queries with JSON mode
-        const genModel = this.genAI.getGenerativeModel({
-            model: modelName,
-            generationConfig: {
-                responseMimeType: 'application/json',
-                maxOutputTokens: maxTokens || 8192,
-                temperature: 0.2
-            }
-        });
-        const combinedPrompt = systemPrompt
-            ? `${systemPrompt}\n\nUser request: ${userPrompt}`
+        const effectivePrompt = webSearch
+            ? `${userPrompt}\n\nCRITICAL: Your response must be ONLY a valid JSON object wrapped in \`\`\`json ... \`\`\` markdown code block. Do NOT include any commentary outside the code block.`
             : userPrompt;
+
+        const payload = {
+            contents: [{
+                parts: [{ text: effectivePrompt }]
+            }],
+            generationConfig: {
+                maxOutputTokens: maxTokens || 8192,
+                temperature: 0.2,
+                // Gemini API rejects search grounding tool when responseMimeType is set
+                ...(webSearch ? {} : { responseMimeType: 'application/json' }),
+            },
+            ...(webSearch ? { tools: [{ google_search: {} }] } : {}),
+            ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+        };
 
         const { signal: combinedSignal, cleanup } = combineAbortSignals(signal, 120000);
         try {
-            // Race against combinedSignal because @google/generative-ai@0.2.x ignores { signal } on generateContent
-            const result = await raceWithAbort(genModel.generateContent(combinedPrompt), combinedSignal);
-            const response = await result.response;
-            const content = response.text();
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey
+                },
+                body: JSON.stringify(payload),
+                signal: combinedSignal
+            });
 
-            if (!content?.trim()) {
-                throw new Error('Empty response from Gemini AI service');
+            if (!response.ok) {
+                let errorMessage = `Gemini API returned error ${response.status}`;
+                try {
+                    const errJson = await response.json();
+                    if (errJson.error && errJson.error.message) {
+                        errorMessage = errJson.error.message;
+                    }
+                } catch {
+                    try {
+                        const errText = await response.text();
+                        if (errText) errorMessage = errText;
+                    } catch {}
+                }
+                const apiErr = new Error(errorMessage);
+                apiErr.status = response.status;
+                throw apiErr;
             }
 
-            const u = result.response?.usageMetadata;
+            const result = await response.json();
+            const candidate = result.candidates?.[0];
+            const content = (candidate?.content?.parts || [])
+                .map(p => p.text || '')
+                .filter(Boolean)
+                .join('\n');
+
+            if (!content?.trim()) {
+                throw new Error(
+                    webSearch
+                        ? 'Empty response from Gemini AI search grounding service'
+                        : 'Empty response from Gemini AI service'
+                );
+            }
+
+            const u = result.usageMetadata;
             const usage = u ? { sent: u.promptTokenCount || 0, received: u.candidatesTokenCount || 0, total: u.totalTokenCount || 0 } : null;
 
             return {
@@ -155,6 +115,7 @@ export class GeminiAdapter {
                 tokensUsed: usage?.total || null,
                 usage,
                 rawResponse: result,
+                ...(webSearch ? { groundingMetadata: candidate?.groundingMetadata || null } : {}),
             };
         } catch (error) {
             throw this.handleApiError(error, signal);
@@ -164,26 +125,32 @@ export class GeminiAdapter {
     }
 
     handleApiError(error, parentSignal = null) {
-        if (parentSignal?.aborted) {
-            const abortErr = new Error('Request cancelled');
-            abortErr.name = 'AbortError';
-            return abortErr;
-        }
-        if (error.name === 'AbortError' || error.name === 'TimeoutError') {
-            return new Error('Gemini API request timed out after 120 seconds.');
-        }
+        const classified = classifyAdapterError('Gemini', error, parentSignal);
+        if (classified !== error) return classified;
         const msg = error.message || '';
-        if (error.status === 401 || msg.includes('API key') || msg.includes('API_KEY_INVALID')) {
-            return new Error('Invalid Gemini API key');
+        if (msg.includes('API key') || msg.includes('API_KEY_INVALID')) {
+            const err = new Error('Invalid Gemini API key');
+            err.status = 401;
+            err.isEnhanced = true;
+            return err;
         }
-        if (error.status === 429 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('credits are depleted') || msg.includes('rate limit')) {
-            return new Error('Gemini API rate limit or credit quota exceeded. Please check your billing/credits.');
+        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('credits are depleted') || msg.includes('rate limit')) {
+            const err = new Error('Gemini API rate limit or credit quota exceeded. Please check your billing/credits.');
+            err.status = 429;
+            err.isEnhanced = true;
+            return err;
         }
-        if (error.status >= 500 || msg.includes('server error')) {
-            return new Error('Gemini API server error. Please try again later.');
+        if (msg.includes('server error')) {
+            const err = new Error('Gemini API server error. Please try again later.');
+            err.status = error.status || 500;
+            err.isEnhanced = true;
+            return err;
         }
         if (msg.includes('SAFETY')) {
-            return new Error('Gemini blocked the request due to safety concerns.');
+            const err = new Error('Gemini blocked the request due to safety concerns.');
+            err.status = 400;
+            err.isEnhanced = true;
+            return err;
         }
         return error;
     }
