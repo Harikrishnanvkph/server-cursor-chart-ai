@@ -1408,19 +1408,6 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
     }
 
     const fetchTasks = [];
-    const ensurePointMetadataSlot = (ds, idx) => {
-      if (!Array.isArray(ds.pointMetadata)) {
-        ds.pointMetadata = Array.from({ length: labels.length }, () => ({}));
-      } else {
-        while (ds.pointMetadata.length < labels.length) {
-          ds.pointMetadata.push({});
-        }
-      }
-      if (!ds.pointMetadata[idx] || typeof ds.pointMetadata[idx] !== 'object') {
-        ds.pointMetadata[idx] = {};
-      }
-      return ds.pointMetadata[idx];
-    };
 
     const chartType = chartData.chartType || 'bar';
     datasets.forEach(ds => {
@@ -1448,42 +1435,10 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
         if (!cleanLabel) return;
 
         const rawQueryMeta = ds.pointImageSearchQueries ? ds.pointImageSearchQueries[idx] : null;
-        const pointMetaEntry = Array.isArray(ds.pointMetadata) ? ds.pointMetadata[idx] : null;
-        const meta = parsePointImageMeta(rawQueryMeta, cleanLabel, userPrompt, chartTitle, wantsFlags, pointMetaEntry);
+        const meta = parsePointImageMeta(rawQueryMeta, cleanLabel, userPrompt, chartTitle, wantsFlags);
 
         // Preserve uploaded inline data: URIs untouched for primary image
         const hasInlineDataUri = typeof currentImg === 'string' && currentImg.startsWith('data:');
-
-        // Resolve secondary brand logo in pointMetadata[idx].logo when a person has an affiliated domain/organization
-        const affiliatedDomain = meta.domain || (typeof pointMetaEntry?.domain === 'string' ? pointMetaEntry.domain.trim() : '');
-        const affiliatedOrg = typeof pointMetaEntry?.organization === 'string' ? pointMetaEntry.organization.trim() : '';
-        if (meta.type === 'person' && (affiliatedDomain || affiliatedOrg)) {
-          const existingLogo = pointMetaEntry?.logo;
-          if (!existingLogo || typeof existingLogo !== 'string' || !/^https?:\/\//i.test(existingLogo)) {
-            const logoTarget = affiliatedOrg || affiliatedDomain;
-            fetchTasks.push(async () => {
-              if (signal?.aborted) return;
-              const logoMeta = parsePointImageMeta(
-                {
-                  type: 'company',
-                  query: `${logoTarget} official logo`,
-                  domain: affiliatedDomain,
-                  wikiTitle: '',
-                  context: `${logoTarget} brand logo`,
-                },
-                logoTarget,
-                userPrompt,
-                chartTitle,
-                false
-              );
-              const resolvedLogo = await resolveEntityImage(logoMeta, logoTarget, userPrompt, chartTitle, signal);
-              if (resolvedLogo) {
-                const slot = ensurePointMetadataSlot(ds, idx);
-                slot.logo = normalizeWikimediaUrl(resolvedLogo);
-              }
-            });
-          }
-        }
 
         if (hasInlineDataUri) {
           return;
@@ -1541,14 +1496,6 @@ The user explicitly requested a "grouped chart" or multiple comparative metrics 
           return out;
         });
       }
-      if (Array.isArray(ds.pointMetadata)) {
-        ds.pointMetadata.forEach(pm => {
-          if (pm && typeof pm.logo === 'string') {
-            const attr = inferImageAttribution(pm.logo);
-            if (attr) attributionSet.add(attr);
-          }
-        });
-      }
     });
 
     if (attributionSet.size > 0) {
@@ -1570,7 +1517,7 @@ function inferImageAttribution(url) {
 /**
  * Parse and normalize structured or string pointImageSearchQueries item into rich entity metadata
  */
-function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = '', wantsFlags = false, fallbackPointMeta = null) {
+function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = '', wantsFlags = false) {
   const combinedContextText = `${userPrompt || ''} ${chartTitle || ''}`.trim();
   const contextLower = combinedContextText.toLowerCase();
 
@@ -1590,16 +1537,6 @@ function parsePointImageMeta(rawMeta, cleanLabel, userPrompt = '', chartTitle = 
     context = String(rawMeta.context || '').trim();
   } else if (typeof rawMeta === 'string' && rawMeta.trim()) {
     query = rawMeta.trim();
-  }
-
-  if (fallbackPointMeta && typeof fallbackPointMeta === 'object') {
-    if (!wikiTitle && typeof fallbackPointMeta.wikiTitle === 'string') wikiTitle = fallbackPointMeta.wikiTitle.trim();
-    if (!domain && typeof fallbackPointMeta.domain === 'string') {
-      domain = fallbackPointMeta.domain.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').trim();
-    }
-    if (!countryCode && typeof fallbackPointMeta.countryCode === 'string') {
-      countryCode = fallbackPointMeta.countryCode.toLowerCase().trim();
-    }
   }
 
   const rawEntityBase = (wikiTitle ? wikiTitle.replace(/_/g, ' ').replace(/\s*\([^)]*\)\s*/g, ' ') : '') || cleanLabel;
@@ -2668,13 +2605,13 @@ function getCountryCode(name) {
 }
 
 /**
- * Lazy on-demand batch resolver for Dynamic Data Binding `.image`, `.logo`, and `.flag` assets.
+ * Lazy on-demand batch resolver for Dynamic Data Binding `.image` assets.
  * Reuses the existing multi-source image pipeline (Wikimedia, Clearbit, Wikipedia, Brave/Tavily,
  * FlagCDN, Google Favicon) and shared in-memory LRU cache without making any LLM requests.
  *
- * @param {Array<{ index: number, name: string, assetType?: 'image'|'logo'|'flag', type?: string, organization?: string, domain?: string, countryCode?: string, wikiTitle?: string, context?: string }>} entities
+ * @param {Array<{ index: number, name: string, assetType?: 'image', type?: string, domain?: string, countryCode?: string, wikiTitle?: string, context?: string }>} entities
  * @param {{ chartTitle?: string, signal?: AbortSignal | null }} options
- * @returns {Promise<Array<{ index: number, assetType: 'image'|'logo'|'flag', url: string | null }>>}
+ * @returns {Promise<Array<{ index: number, assetType: 'image', url: string | null }>>}
  */
 export async function resolveEntityAssetsBatch(entities = [], options = {}) {
   const { chartTitle = '', signal = null } = options;
@@ -2685,68 +2622,24 @@ export async function resolveEntityAssetsBatch(entities = [], options = {}) {
 
   const tasks = capped.map((item, slotIdx) => async () => {
     const index = Number.isInteger(item?.index) ? item.index : slotIdx;
-    const rawAssetType = String(item?.assetType || 'image').toLowerCase().trim();
-    const assetType = rawAssetType === 'logo' || rawAssetType === 'flag' ? rawAssetType : 'image';
+    const assetType = 'image';
     const cleanName = String(item?.name || '').trim();
-    const organization = String(item?.organization || '').trim();
     const domain = String(item?.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').trim();
     const rawCountryCode = String(item?.countryCode || '').toLowerCase().trim();
     const wikiTitle = String(item?.wikiTitle || '').trim();
     const context = String(item?.context || chartTitle || '').trim();
 
-    if (signal?.aborted || (!cleanName && !organization && !domain && !rawCountryCode)) {
+    if (signal?.aborted || (!cleanName && !domain && !rawCountryCode)) {
       results[slotIdx] = { index, assetType, url: null };
       return;
     }
 
-    // 1. Flag lookup (deterministic, zero external fetch)
-    if (assetType === 'flag') {
-      const iso = /^[a-z]{2}$/.test(rawCountryCode)
-        ? rawCountryCode
-        : getCountryCode(cleanName) || getCountryCode(organization);
-      results[slotIdx] = {
-        index,
-        assetType,
-        url: iso ? `https://flagcdn.com/w80/${iso}.png` : null,
-      };
-      return;
-    }
-
-    // 2. Company/brand logo lookup (forces company pipeline using organization || name + domain)
-    if (assetType === 'logo') {
-      const logoTarget = organization || cleanName;
-      const logoMeta = parsePointImageMeta(
-        {
-          type: 'company',
-          query: `${logoTarget} official logo`,
-          domain,
-          wikiTitle: organization ? '' : wikiTitle,
-          context: context || `${logoTarget} brand logo`,
-        },
-        logoTarget,
-        context,
-        chartTitle,
-        false
-      );
-      const resolvedLogo = await resolveEntityImage(logoMeta, logoTarget, context, chartTitle, signal);
-      results[slotIdx] = {
-        index,
-        assetType,
-        url: resolvedLogo ? normalizeWikimediaUrl(resolvedLogo) : null,
-      };
-      return;
-    }
-
-    // 3. Entity primary image lookup (portrait/photo/country flag/company emblem)
-    // IMPORTANT: If a person has an affiliated `organization` + `domain` (e.g., Elon Musk + tesla.com),
-    // do NOT pass `domain` into the primary `.image` lookup so we resolve their portrait instead of Tesla's logo.
     const rawType = String(item?.type || '').toLowerCase().trim();
-    const isPersonWithCompany = Boolean(organization) && rawType !== 'company';
     const imageMeta = parsePointImageMeta(
       {
-        type: rawType || (isPersonWithCompany ? 'person' : ''),
+        type: rawType,
         wikiTitle,
-        domain: isPersonWithCompany ? '' : domain,
+        domain,
         countryCode: rawType === 'country' ? rawCountryCode : '',
         context,
       },

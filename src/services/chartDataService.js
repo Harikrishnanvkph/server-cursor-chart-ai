@@ -2,6 +2,10 @@ import { supabaseAdminClient } from '../supabase/client.js';
 import { randomUUID } from 'node:crypto';
 import { isValidUuid } from '../utils/validators.js';
 
+const normalizeFormatId = (id) => (
+  typeof id === 'string' ? id.replace(/^(unsaved-)+/, '').trim() : ''
+);
+
 class ChartDataService {
 
   // =============================================
@@ -422,11 +426,11 @@ class ChartDataService {
       const formatIdsToFetch = new Set();
       snapshots.forEach((snap) => {
         const formatData = snap.chart_config?.formatData;
-        const formatId = formatData?.formatId;
+        const cleanFormatId = normalizeFormatId(formatData?.formatId);
         const hasEmbeddedSkeleton = Boolean(formatData?.formatSnapshot?.skeleton);
         const hasZones = Boolean(snap.template_structure && !snap.template_structure.isFormatReference && snap.template_structure.zones);
-        if (formatId && !hasEmbeddedSkeleton && !hasZones) {
-          formatIdsToFetch.add(formatId);
+        if (cleanFormatId && isValidUuid(cleanFormatId) && !hasEmbeddedSkeleton && !hasZones) {
+          formatIdsToFetch.add(cleanFormatId);
         }
       });
 
@@ -453,8 +457,8 @@ class ChartDataService {
       // 4. Key snapshots by conversation_id and attach pre-resolved format skeletons
       const result = {};
       snapshots.forEach((snap) => {
-        const formatId = snap.chart_config?.formatData?.formatId;
-        const resolvedSkeleton = formatId ? formatSkeletonMap.get(formatId) : null;
+        const cleanFormatId = normalizeFormatId(snap.chart_config?.formatData?.formatId);
+        const resolvedSkeleton = cleanFormatId ? formatSkeletonMap.get(cleanFormatId) : null;
         result[snap.conversation_id] = resolvedSkeleton
           ? { ...snap, template_structure: resolvedSkeleton }
           : snap;
@@ -617,18 +621,21 @@ class ChartDataService {
         if (formatData.formatSnapshot?.skeleton?.zones) {
           data.template_structure = formatData.formatSnapshot.skeleton;
         } else {
-          const visibilityFilter = isValidUuid(ownerId)
-            ? `is_official.eq.true,is_public.eq.true,user_id.eq.${ownerId.trim()}`
-            : 'is_official.eq.true,is_public.eq.true';
-          const { data: fmt, error: fmtError } = await supabaseAdminClient
-            .from('format_blueprints')
-            .select('skeleton')
-            .eq('id', formatData.formatId)
-            .or(visibilityFilter)
-            .maybeSingle();
+          const cleanFormatId = normalizeFormatId(formatData.formatId);
+          if (isValidUuid(cleanFormatId)) {
+            const visibilityFilter = isValidUuid(ownerId)
+              ? `is_official.eq.true,is_public.eq.true,user_id.eq.${ownerId.trim()}`
+              : 'is_official.eq.true,is_public.eq.true';
+            const { data: fmt, error: fmtError } = await supabaseAdminClient
+              .from('format_blueprints')
+              .select('skeleton')
+              .eq('id', cleanFormatId)
+              .or(visibilityFilter)
+              .maybeSingle();
 
-          if (!fmtError && fmt?.skeleton) {
-            data.template_structure = fmt.skeleton;
+            if (!fmtError && fmt?.skeleton) {
+              data.template_structure = fmt.skeleton;
+            }
           }
         }
       }

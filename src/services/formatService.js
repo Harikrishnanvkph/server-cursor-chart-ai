@@ -113,10 +113,19 @@ class FormatService {
    */
   async getFormatById(formatId, userId = null, isAdmin = false) {
     try {
+      const normalizedId = typeof formatId === 'string'
+        ? formatId.replace(/^(unsaved-)+/, '').trim()
+        : '';
+      if (!isValidUuid(normalizedId)) {
+        const notFound = new Error('Format not found');
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+
       let query = supabaseAdminClient
         .from('format_blueprints')
         .select('*')
-        .eq('id', formatId);
+        .eq('id', normalizedId);
 
       if (isAdmin) {
         // Admins can open any blueprint in the publishing console.

@@ -111,68 +111,6 @@ function coerceToFiniteNumber(val) {
 }
 
 /**
- * Sanitize a single per-point metadata entry so it stays lean, flat, and storage-safe.
- * Strips base64 data: URIs, blocks prototype-pollution keys, and caps string lengths.
- */
-export function sanitizePointMetadataEntry(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-
-  const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-  const MAX_CUSTOM_KEYS = 16;
-  const clean = {};
-  let count = 0;
-
-  for (const key of Object.keys(raw)) {
-    if (count >= MAX_CUSTOM_KEYS) break;
-    if (FORBIDDEN_KEYS.has(key)) continue;
-
-    const val = raw[key];
-    if (val === null || val === undefined || val === '') continue;
-
-    if (typeof val === 'string') {
-      const trimmed = val.trim();
-      if (!trimmed || trimmed.startsWith('data:')) continue;
-      if (key === 'countryCode') {
-        const iso = trimmed.toLowerCase();
-        if (/^[a-z]{2}$/.test(iso)) {
-          clean.countryCode = iso;
-          count++;
-        }
-        continue;
-      }
-      if (key === 'domain') {
-        const cleanDomain = trimmed.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-        if (cleanDomain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanDomain)) {
-          clean.domain = cleanDomain.slice(0, 160);
-          count++;
-        }
-        continue;
-      }
-      if (key === 'icon') {
-        const isSemanticIcon = /^[a-z0-9][a-z0-9:-]{0,62}$/i.test(trimmed);
-        if (isSemanticIcon || /^https?:\/\//i.test(trimmed)) {
-          clean.icon = trimmed.slice(0, isSemanticIcon ? 64 : 512);
-          count++;
-        }
-        continue;
-      }
-      const isUrlLike = key === 'url' || key === 'logo' || key === 'flag';
-      if (isUrlLike && !/^https?:\/\//i.test(trimmed)) continue;
-      clean[key] = trimmed.slice(0, isUrlLike ? 512 : 160);
-      count++;
-    } else if (typeof val === 'number' && Number.isFinite(val)) {
-      clean[key] = val;
-      count++;
-    } else if (typeof val === 'boolean') {
-      clean[key] = val;
-      count++;
-    }
-  }
-
-  return clean;
-}
-
-/**
  * Sanitize optional grounding metadata emitted by the LLM (timePeriod, sources, verifiedMetrics).
  */
 export function sanitizeGrounding(rawGrounding) {
@@ -205,18 +143,10 @@ export function sanitizeGrounding(rawGrounding) {
           const num = coerceToFiniteNumber(m.value);
           entry.value = num;
         }
-        const metaFields = sanitizePointMetadataEntry({
-          unit: m.unit,
-          subtitle: m.subtitle,
-          organization: m.organization,
-          domain: m.domain,
-          countryCode: m.countryCode,
-          wikiTitle: m.wikiTitle,
-          url: m.url,
-          logo: m.logo,
-          flag: m.flag,
-        });
-        return { ...entry, ...metaFields };
+        if (typeof m.unit === 'string' && m.unit.trim()) {
+          entry.unit = m.unit.trim().slice(0, 64);
+        }
+        return entry;
       })
       .filter(m => Object.keys(m).length > 0);
     if (metrics.length > 0) {
@@ -274,19 +204,6 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
   if (sanitizedGrounding) {
     chartResponse.grounding = sanitizedGrounding;
     dataContainer.grounding = sanitizedGrounding;
-  }
-
-  // Build lookup of grounding.verifiedMetrics by normalized entity name for zero-cost pointMetadata enrichment
-  const groundingByEntity = new Map();
-  if (sanitizedGrounding?.verifiedMetrics) {
-    for (const metric of sanitizedGrounding.verifiedMetrics) {
-      if (metric.entity) {
-        const key = metric.entity.toLowerCase();
-        if (!groundingByEntity.has(key)) {
-          groundingByEntity.set(key, metric);
-        }
-      }
-    }
   }
 
   // 3. Sanitize each dataset
@@ -383,58 +300,6 @@ export function validateAndSanitizeChartData(chartResponse, isFormatRequest = fa
         if (ds.borderColor.length > labels.length) {
           ds.borderColor = ds.borderColor.slice(0, labels.length);
         }
-      }
-    }
-
-    // 4. Project & sanitize lightweight per-point metadata (merging grounding, pointImageSearchQueries, and ds.pointMetadata)
-    const pointCount = Array.isArray(ds.data) ? ds.data.length : 0;
-    if (pointCount > 0) {
-      const dsLabels = Array.isArray(ds.sliceLabels) && ds.sliceLabels.length > 0 ? ds.sliceLabels : labels;
-      const builtMetadata = new Array(pointCount);
-      let hasAnyMeta = false;
-
-      for (let ptIdx = 0; ptIdx < pointCount; ptIdx++) {
-        const labelStr = String(dsLabels[ptIdx] ?? '').trim().toLowerCase();
-        const groundMatch =
-          (labelStr && groundingByEntity.get(labelStr)) ||
-          (sanitizedGrounding?.verifiedMetrics?.length === pointCount ? sanitizedGrounding.verifiedMetrics[ptIdx] : null);
-        const queryMeta = Array.isArray(ds.pointImageSearchQueries) ? ds.pointImageSearchQueries[ptIdx] : null;
-        const explicitMeta = Array.isArray(ds.pointMetadata) ? ds.pointMetadata[ptIdx] : null;
-
-        const merged = sanitizePointMetadataEntry({
-          ...(groundMatch
-            ? {
-                unit: groundMatch.unit,
-                subtitle: groundMatch.subtitle,
-                organization: groundMatch.organization,
-                domain: groundMatch.domain,
-                countryCode: groundMatch.countryCode,
-                wikiTitle: groundMatch.wikiTitle,
-                url: groundMatch.url,
-                logo: groundMatch.logo,
-                flag: groundMatch.flag,
-              }
-            : {}),
-          ...(queryMeta && typeof queryMeta === 'object'
-            ? {
-                domain: queryMeta.domain,
-                countryCode: queryMeta.countryCode,
-                wikiTitle: queryMeta.wikiTitle,
-              }
-            : {}),
-          ...(explicitMeta && typeof explicitMeta === 'object' ? explicitMeta : {}),
-        });
-
-        builtMetadata[ptIdx] = merged;
-        if (Object.keys(merged).length > 0) {
-          hasAnyMeta = true;
-        }
-      }
-
-      if (hasAnyMeta) {
-        ds.pointMetadata = builtMetadata;
-      } else if (Array.isArray(ds.pointMetadata)) {
-        delete ds.pointMetadata;
       }
     }
   });

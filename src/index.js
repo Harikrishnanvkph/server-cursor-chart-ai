@@ -254,7 +254,7 @@ const entityAssetLimiter = rateLimit({
   message: { error: 'Too many entity asset resolution requests. Please try again shortly.' }
 });
 
-// Lazy on-demand entity asset resolver for Dynamic Data Binding (.image / .logo / .flag)
+// Lazy on-demand entity asset resolver for Dynamic Data Binding (.image)
 // Does NOT call any LLM or consume AI credits; reuses the multi-source image resolver + LRU cache.
 app.post('/api/resolve-entity-assets', requireAuth, entityAssetLimiter, async (req, res) => {
   const { entities, chartTitle } = req.body || {};
@@ -269,9 +269,8 @@ app.post('/api/resolve-entity-assets', requireAuth, entityAssetLimiter, async (r
   const sanitizedEntities = entities.map((item, idx) => ({
     index: Number.isInteger(item?.index) && item.index >= 0 ? item.index : idx,
     name: typeof item?.name === 'string' ? item.name.trim().slice(0, 160) : '',
-    assetType: item?.assetType === 'logo' || item?.assetType === 'flag' ? item.assetType : 'image',
+    assetType: 'image',
     type: typeof item?.type === 'string' ? item.type.trim().slice(0, 32) : '',
-    organization: typeof item?.organization === 'string' ? item.organization.trim().slice(0, 160) : '',
     domain: typeof item?.domain === 'string' ? item.domain.trim().slice(0, 160) : '',
     countryCode: typeof item?.countryCode === 'string' ? item.countryCode.trim().slice(0, 8) : '',
     wikiTitle: typeof item?.wikiTitle === 'string' ? item.wikiTitle.trim().slice(0, 160) : '',
