@@ -335,14 +335,16 @@ export async function getUserSubscription(userId, options = {}) {
     const now = new Date();
     if (resetAt <= now) {
       const nextReset = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+      const resetBaselineLimit = freeAiLimit + walletState.purchased_ai_credits;
       freeAiUsed = 0;
       resetAt = nextReset;
+      profile.ai_credits_limit = resetBaselineLimit;
 
       await supabaseAdminClient
         .from('profiles')
         .update({
           ai_credits_used: 0,
-          ai_credits_limit: freeAiLimit,
+          ai_credits_limit: resetBaselineLimit,
           credits_reset_at: nextReset.toISOString(),
         })
         .eq('id', userId);
@@ -352,31 +354,38 @@ export async function getUserSubscription(userId, options = {}) {
     const purchasedAiCredits = walletState.purchased_ai_credits;
     const totalAiRemaining = freeAiRemaining + purchasedAiCredits;
 
-    // Calculate total purchased AI credits ever granted across all completed orders
-    let totalPurchasedAiGranted = walletState.total_purchased_ai_credits || 0;
+    // Detect legacy cumulative lifetime inflation from the old formula
+    // (where ai_credits_limit summed every historical AI credit pack ever bought).
+    let txPurchasedSum = 0;
+    let aiPackCount = 0;
     if (Array.isArray(completedTx) && completedTx.length > 0) {
-      let txPurchasedSum = 0;
       for (const tx of completedTx) {
         const pId = tx.pack_id || tx.metadata?.packId;
         if (pId === 'ai_lite') {
           const isLegacy15 = tx.metadata?.aiCredits === 15 || (new Date(tx.created_at || 0) < new Date('2026-11-09T15:00:00Z') && tx.metadata?.aiCredits !== 30);
           txPurchasedSum += isLegacy15 ? 15 : CREDIT_PACKS.ai_lite.aiCredits;
+          aiPackCount += 1;
         } else if (pId === 'ai_pro') {
           const isLegacy60 = tx.metadata?.aiCredits === 60 || (new Date(tx.created_at || 0) < new Date('2026-11-09T15:00:00Z') && tx.metadata?.aiCredits !== 100);
           txPurchasedSum += isLegacy60 ? 60 : CREDIT_PACKS.ai_pro.aiCredits;
+          aiPackCount += 1;
         }
       }
-      totalPurchasedAiGranted = Math.max(totalPurchasedAiGranted, txPurchasedSum);
     }
 
     const tier = profile.subscription_tier || 'free';
 
-    // Total AI limit is Free Monthly Allowance (10) + Total Purchased Credits Ever Granted
-    // It NEVER shrinks as credits are consumed, and Cloud-only packs do not inflate AI limits.
-    const totalAiLimit = Math.max(
-      freeAiLimit + totalPurchasedAiGranted,
-      totalAiRemaining
-    );
+    // Recharge/cycle baseline: fixed while spending, resets to new balance on top-up or 30-day cycle reset.
+    const isLegacyCumulativeLimit =
+      aiPackCount > 1 &&
+      profile.ai_credits_limit === freeAiLimit + txPurchasedSum &&
+      profile.ai_credits_limit > totalAiRemaining;
+
+    const storedAiLimit = isLegacyCumulativeLimit
+      ? Math.max(freeAiLimit, totalAiRemaining)
+      : Math.max(Number(profile.ai_credits_limit) || freeAiLimit, freeAiLimit);
+
+    const totalAiLimit = Math.max(storedAiLimit, totalAiRemaining);
 
     const permanentCloudCredits = walletState.permanent_cloud_credits;
     const activeCloudGrants = walletState.cloud_grants || [];
@@ -1024,14 +1033,20 @@ export async function fulfillCreditPackPurchase({
   }
 
   // Update profile tier badge ('pro' stays 'pro' if they already bought a Pro pack)
+  // and reset AI credit baseline to the new total remaining balance on AI pack top-ups.
   const { data: currentProfile } = await supabaseAdminClient
     .from('profiles')
-    .select('subscription_tier')
+    .select('subscription_tier, ai_credits_used')
     .eq('id', userId)
     .maybeSingle();
 
   const nextBadge =
     currentProfile?.subscription_tier === 'pro' || pack.badge === 'pro' ? 'pro' : 'lite';
+
+  const freeAiLimit = FREE_BASELINE.monthlyFreeAiCredits;
+  const freeAiUsed = Math.min(freeAiLimit, Math.max(0, currentProfile?.ai_credits_used ?? 0));
+  const freeAiRemaining = Math.max(0, freeAiLimit - freeAiUsed);
+  const nextAiCreditsLimit = freeAiRemaining + walletState.purchased_ai_credits;
 
   await supabaseAdminClient
     .from('profiles')
@@ -1041,6 +1056,7 @@ export async function fulfillCreditPackPurchase({
       country_code: countryCode,
       billing_currency: currency,
       subscription_status: 'active',
+      ...(pack.category === 'ai' ? { ai_credits_limit: nextAiCreditsLimit } : {}),
     })
     .eq('id', userId);
 
